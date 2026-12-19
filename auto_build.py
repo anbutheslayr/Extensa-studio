@@ -3,7 +3,9 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -11,38 +13,226 @@ from datetime import datetime
 
 API_URL = "http://127.0.0.1:8087/v1/chat/completions"
 MODEL = "qwen4-35b-a3b"
-PLAN_FILE = "auto_plan.json"
-CONTRACT_FILE = "BUILD_CONTRACT.md"
-CONTRACT_META_FILE = ".build_contract_meta.json"
-LOG_FILE = "overnight.log"
+DEFAULT_OUTPUT_DIR = "."
 
-MAX_CONTEXT_CHARS_TOTAL = 12000
-MAX_CONTEXT_CHARS_PER_FILE = 3500
-MIN_OUTPUT_CHARS = 20
-REQUEST_GAP_SECONDS = 1.5
-PLAN_MAX_TOKENS = 2048
+EXTENSA_DIR = os.environ.get("EXTENSA_DIR", r"D:\Ai projs\Extensa-builder")
+EXTENSA_START_BAT = os.environ.get("EXTENSA_START_BAT", os.path.join(EXTENSA_DIR, "start.bat"))
+AUTO_RESTART_ON_OOM = True
+MAX_SERVER_RESTARTS = 3
+SERVER_READY_TIMEOUT_SEC = 180
+SERVER_RESTART_COOLDOWN_SEC = 20
+
+PLAN_FILENAME = "auto_plan.json"
+CONTRACT_FILENAME = "BUILD_CONTRACT.md"
+CONTRACT_META_FILENAME = ".build_contract_meta.json"
+SYMBOLS_FILENAME = ".symbols_manifest.json"
+LOG_FILENAME = "overnight.log"
+
+MAX_CONTEXT_CHARS_TOTAL = 14000
+MAX_CONTEXT_CHARS_PER_FILE = 4000
+MIN_OUTPUT_CHARS = 24
+REQUEST_GAP_SECONDS = 1.0
+PLAN_MAX_TOKENS = 2560
+LENGTH_RETRY_STEP = 1536
+LENGTH_RETRY_ATTEMPTS = 3
+MAX_TOKEN_CEILING = 32768
+
+_SERVER_RESTART_LOCK = threading.Lock()
+_SERVER_RESTART_COUNT = 0
+_LAST_SERVER_RESTART_TS = 0.0
+
+OOM_ERROR_MARKERS = (
+    "replicate_embed",
+    "cudahostalloc",
+    "engine state recovery reset failed",
+    "online_spec_reset",
+    "out of memory",
+)
 
 
-def log(msg: str) -> None:
+class AbortController:
+    """Thread-safe cancellation handle that can close an in-flight HTTP response."""
+
+    def __init__(self) -> None:
+        self.stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._active_resp = None
+
+    def reset(self) -> None:
+        self.stop_event.clear()
+        with self._lock:
+            self._active_resp = None
+
+    def set_response(self, resp) -> None:
+        with self._lock:
+            self._active_resp = resp
+
+    def clear_response(self, resp=None) -> None:
+        with self._lock:
+            if resp is None or self._active_resp is resp:
+                self._active_resp = None
+
+    def abort(self) -> None:
+        self.stop_event.set()
+        with self._lock:
+            resp = self._active_resp
+            self._active_resp = None
+        if resp is not None:
+            try:
+                fp = getattr(resp, "fp", None)
+                if fp is not None:
+                    fp.close()
+            except Exception:
+                pass
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    @property
+    def is_aborted(self) -> bool:
+        return self.stop_event.is_set()
+
+
+class GenerationAborted(Exception):
+    pass
+
+
+class LengthTruncatedError(Exception):
+    pass
+
+
+def project_paths(output_dir: str = DEFAULT_OUTPUT_DIR) -> dict[str, str]:
+    root = os.path.abspath(output_dir or DEFAULT_OUTPUT_DIR)
+    return {
+        "root": root,
+        "plan": os.path.join(root, PLAN_FILENAME),
+        "contract": os.path.join(root, CONTRACT_FILENAME),
+        "contract_meta": os.path.join(root, CONTRACT_META_FILENAME),
+        "symbols": os.path.join(root, SYMBOLS_FILENAME),
+        "log": os.path.join(root, LOG_FILENAME),
+    }
+
+
+def log(msg: str, output_dir: str = DEFAULT_OUTPUT_DIR) -> None:
+    paths = project_paths(output_dir)
+    os.makedirs(paths["root"], exist_ok=True)
     line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
     print(line, flush=True)
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
+    with open(paths["log"], "a", encoding="utf-8") as f:
         f.write(line + "\n")
+
+
+def _is_oom_or_recovery_error(text: str) -> bool:
+    low = (text or "").lower()
+    return any(marker in low for marker in OOM_ERROR_MARKERS)
+
+
+def _models_url_from_chat_url(api_url: str) -> str:
+    idx = api_url.find("/v1/")
+    if idx != -1:
+        return api_url[:idx] + "/v1/models"
+    return api_url.rstrip("/") + "/models"
+
+
+def _wait_for_server_ready(api_url: str, abort_ctrl: AbortController | None, output_dir: str) -> bool:
+    models_url = _models_url_from_chat_url(api_url)
+    deadline = time.time() + SERVER_READY_TIMEOUT_SEC
+    while time.time() < deadline:
+        if abort_ctrl and abort_ctrl.is_aborted:
+            raise GenerationAborted("Generation aborted by user.")
+        try:
+            req = urllib.request.Request(models_url, method="GET")
+            with urllib.request.urlopen(req, timeout=5) as r:
+                if r.status == 200:
+                    log("Extensa server is back online and ready.", output_dir)
+                    return True
+        except Exception:
+            pass
+        time.sleep(3)
+    log(f"Timed out waiting {SERVER_READY_TIMEOUT_SEC}s for Extensa server reload.", output_dir)
+    return False
+
+
+def restart_extensa_server(
+    api_url: str = API_URL,
+    abort_ctrl: AbortController | None = None,
+    output_dir: str = DEFAULT_OUTPUT_DIR,
+    reason: str = "",
+) -> bool:
+    global _SERVER_RESTART_COUNT, _LAST_SERVER_RESTART_TS
+    if not AUTO_RESTART_ON_OOM:
+        return False
+
+    with _SERVER_RESTART_LOCK:
+        if abort_ctrl and abort_ctrl.is_aborted:
+            raise GenerationAborted("Generation aborted by user.")
+        if _SERVER_RESTART_COUNT >= MAX_SERVER_RESTARTS:
+            log(f"Server auto-restart limit ({MAX_SERVER_RESTARTS}) reached.", output_dir)
+            return False
+        now = time.time()
+        if now - _LAST_SERVER_RESTART_TS < SERVER_RESTART_COOLDOWN_SEC:
+            wait_left = SERVER_RESTART_COOLDOWN_SEC - (now - _LAST_SERVER_RESTART_TS)
+            log(f"Server restart cooldown active; waiting {wait_left:.1f}s...", output_dir)
+            time.sleep(wait_left)
+
+        _SERVER_RESTART_COUNT += 1
+        _LAST_SERVER_RESTART_TS = time.time()
+        log(
+            f"[server-restart {_SERVER_RESTART_COUNT}/{MAX_SERVER_RESTARTS}] "
+            f"Triggering Extensa reload due to: {reason[:160]}",
+            output_dir,
+        )
+
+        # Terminate wedged extensa.exe instances so start.bat loop cleanly reloads.
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/IM", "extensa.exe"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except Exception as e:
+            log(f"Warning: taskkill extensa.exe failed: {e}", output_dir)
+
+        time.sleep(3)
+
+        if os.path.exists(EXTENSA_START_BAT):
+            try:
+                creation_flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                subprocess.Popen(
+                    ["cmd.exe", "/c", EXTENSA_START_BAT],
+                    cwd=EXTENSA_DIR if os.path.isdir(EXTENSA_DIR) else None,
+                    creationflags=creation_flags,
+                )
+                log(f"Launched {EXTENSA_START_BAT}; waiting for model reload...", output_dir)
+            except Exception as e:
+                log(f"Warning: failed to launch {EXTENSA_START_BAT}: {e}", output_dir)
+        else:
+            log(
+                f"Note: {EXTENSA_START_BAT} not found; polling {api_url} in case loop restarts on its own.",
+                output_dir,
+            )
+
+        return _wait_for_server_ready(api_url, abort_ctrl, output_dir)
 
 
 def strip_thinking(text: str) -> str:
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
 
-def extract_code(text: str) -> str:
+def extract_code(text: str) -> tuple[str, bool]:
+    """Returns (code, had_closed_fence)."""
     cleaned = strip_thinking(text)
     blocks = re.findall(r"```[a-zA-Z0-9_+-]*\n(.*?)```", cleaned, flags=re.DOTALL)
     if blocks:
-        return max(blocks, key=len).strip() + "\n"
+        return max(blocks, key=len).strip() + "\n", True
     open_fence = re.search(r"```[a-zA-Z0-9_+-]*\r?\n(.*)$", cleaned, flags=re.DOTALL)
     if open_fence:
-        return open_fence.group(1).strip() + "\n"
-    return (cleaned.strip() + "\n") if cleaned.strip() else ""
+        return open_fence.group(1).strip() + "\n", False
+    if cleaned.strip():
+        return cleaned.strip() + "\n", False
+    return "", False
 
 
 def extract_json_array(text: str) -> list:
@@ -73,7 +263,6 @@ def extract_json_array(text: str) -> list:
         except json.JSONDecodeError:
             continue
     if recovered:
-        log("Warning: planner JSON was truncated; recovered partial task list.")
         return recovered
     raise ValueError("Planner returned invalid/truncated JSON.")
 
@@ -86,12 +275,11 @@ def _build_payload(
     stream: bool,
     reasoning_effort: str = "default",
 ) -> dict:
-    tokens = max(256, int(max_tokens))
     payload = {
         "model": model,
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": tokens,
+        "max_tokens": max(256, min(MAX_TOKEN_CEILING, int(max_tokens))),
         "stream": stream,
     }
     if reasoning_effort and reasoning_effort != "default":
@@ -99,40 +287,76 @@ def _build_payload(
     return payload
 
 
-def open_chat(payload: dict, api_url: str = API_URL, retries: int = 4):
+def open_chat(
+    payload: dict,
+    api_url: str = API_URL,
+    retries: int = 4,
+    abort_ctrl: AbortController | None = None,
+    output_dir: str = DEFAULT_OUTPUT_DIR,
+):
     data = json.dumps(payload).encode("utf-8")
     last_err = None
     for attempt in range(1, retries + 1):
+        if abort_ctrl and abort_ctrl.is_aborted:
+            raise GenerationAborted("Generation aborted by user.")
         try:
-            time.sleep(REQUEST_GAP_SECONDS if attempt == 1 else 0)
+            if attempt == 1 and REQUEST_GAP_SECONDS > 0:
+                time.sleep(REQUEST_GAP_SECONDS)
             req = urllib.request.Request(
                 api_url,
                 data=data,
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            return urllib.request.urlopen(req, timeout=600)
+            resp = urllib.request.urlopen(req, timeout=600)
+            if resp is None:
+                raise RuntimeError("Server returned a None response object.")
+            if abort_ctrl:
+                abort_ctrl.set_response(resp)
+            return resp
         except urllib.error.HTTPError as e:
+            if abort_ctrl and abort_ctrl.is_aborted:
+                raise GenerationAborted("Generation aborted by user.")
             body_snippet = ""
             try:
                 body_snippet = e.read().decode("utf-8", errors="replace").strip()[:300]
             except Exception:
                 pass
-            last_err = RuntimeError(
-                f"HTTP {e.code}: {e.reason}" + (f" | {body_snippet}" if body_snippet else "")
-            )
+            err_msg = f"HTTP {e.code}: {e.reason}" + (f" | {body_snippet}" if body_snippet else "")
+            last_err = RuntimeError(err_msg)
+
+            if _is_oom_or_recovery_error(err_msg):
+                restarted = restart_extensa_server(
+                    api_url=api_url,
+                    abort_ctrl=abort_ctrl,
+                    output_dir=output_dir,
+                    reason=err_msg,
+                )
+                if restarted and attempt < retries:
+                    continue
+
             if attempt == retries:
                 raise last_err
-            is_oom = "out of memory" in body_snippet.lower() or "replicate_embed" in body_snippet.lower()
-            delay = min(30, attempt * (12 if is_oom else 6)) if e.code in (429, 500, 502, 503, 504) else 6
-            log(f"  [retry {attempt}/{retries}] {last_err} (sleep {delay}s)")
+            delay = min(30, attempt * 6) if e.code in (429, 500, 502, 503, 504) else 6
+            log(f"  [retry {attempt}/{retries}] {last_err} (sleep {delay}s)", output_dir)
             time.sleep(delay)
         except Exception as e:
+            if abort_ctrl and abort_ctrl.is_aborted:
+                raise GenerationAborted("Generation aborted by user.")
             last_err = e
+            if _is_oom_or_recovery_error(str(e)):
+                restarted = restart_extensa_server(
+                    api_url=api_url,
+                    abort_ctrl=abort_ctrl,
+                    output_dir=output_dir,
+                    reason=str(e),
+                )
+                if restarted and attempt < retries:
+                    continue
             if attempt == retries:
                 raise
             delay = min(30, attempt * 6)
-            log(f"  [retry {attempt}/{retries}] {e} (sleep {delay}s)")
+            log(f"  [retry {attempt}/{retries}] {e} (sleep {delay}s)", output_dir)
             time.sleep(delay)
     raise RuntimeError(f"Request failed: {last_err}")
 
@@ -142,14 +366,31 @@ def _consume_stream(
     on_chunk=None,
     on_thought=None,
     print_progress: bool = False,
-) -> str:
+    abort_ctrl: AbortController | None = None,
+) -> tuple[str, str]:
+    """Returns (content, finish_reason)."""
+    if resp is None:
+        raise GenerationAborted("Empty HTTP response.")
+
     chunks, total_chars = [], 0
+    finish_reason = ""
     in_think = False
     think_buf = ""
     t0 = time.time()
 
     try:
-        for raw_line in resp:
+        while True:
+            if abort_ctrl and abort_ctrl.is_aborted:
+                raise GenerationAborted("Generation aborted by user.")
+            try:
+                raw_line = resp.readline()
+            except (AttributeError, ValueError, OSError) as e:
+                if abort_ctrl and abort_ctrl.is_aborted:
+                    raise GenerationAborted("Generation aborted by user.") from e
+                raise RuntimeError(f"Stream read interrupted: {e}") from e
+            if not raw_line:
+                break
+
             line = raw_line.decode("utf-8", errors="ignore").strip()
             if not line.startswith("data: "):
                 continue
@@ -163,7 +404,10 @@ def _consume_stream(
             choices = evt.get("choices") or []
             if not choices:
                 continue
-            delta = choices[0].get("delta", {})
+            choice = choices[0]
+            if choice.get("finish_reason"):
+                finish_reason = str(choice["finish_reason"])
+            delta = choice.get("delta", {})
 
             reasoning = (
                 delta.get("reasoning_content")
@@ -207,6 +451,8 @@ def _consume_stream(
                             think_buf = think_buf[end_idx + 8 :]
                             in_think = False
     finally:
+        if abort_ctrl:
+            abort_ctrl.clear_response(resp)
         try:
             resp.close()
         except Exception:
@@ -216,23 +462,24 @@ def _consume_stream(
         on_thought(think_buf)
     if print_progress:
         print()
-    return "".join(chunks)
+    return "".join(chunks), finish_reason
 
 
 def _goal_fingerprint(goal: str) -> str:
     return hashlib.sha256(goal.strip().encode("utf-8")).hexdigest()[:16]
 
 
-def load_contract(goal: str | None = None) -> str:
-    if not os.path.exists(CONTRACT_FILE):
+def load_contract(goal: str | None = None, output_dir: str = DEFAULT_OUTPUT_DIR) -> str:
+    paths = project_paths(output_dir)
+    if not os.path.exists(paths["contract"]):
         return ""
-    with open(CONTRACT_FILE, "r", encoding="utf-8", errors="replace") as f:
+    with open(paths["contract"], "r", encoding="utf-8", errors="replace") as f:
         text = f.read().strip()
     if len(text) < 40:
         return ""
-    if goal and os.path.exists(CONTRACT_META_FILE):
+    if goal and os.path.exists(paths["contract_meta"]):
         try:
-            with open(CONTRACT_META_FILE, "r", encoding="utf-8") as f:
+            with open(paths["contract_meta"], "r", encoding="utf-8") as f:
                 meta = json.load(f)
             if meta.get("goal_hash") != _goal_fingerprint(goal):
                 return ""
@@ -241,13 +488,15 @@ def load_contract(goal: str | None = None) -> str:
     return text
 
 
-def save_contract(goal: str, contract: str) -> None:
+def save_contract(goal: str, contract: str, output_dir: str = DEFAULT_OUTPUT_DIR) -> None:
+    paths = project_paths(output_dir)
+    os.makedirs(paths["root"], exist_ok=True)
     cleaned = strip_thinking(contract).strip()
     if len(cleaned) < 40:
         raise ValueError("Generated build contract was empty or too short.")
-    with open(CONTRACT_FILE, "w", encoding="utf-8") as f:
+    with open(paths["contract"], "w", encoding="utf-8") as f:
         f.write(cleaned + "\n")
-    with open(CONTRACT_META_FILE, "w", encoding="utf-8") as f:
+    with open(paths["contract_meta"], "w", encoding="utf-8") as f:
         json.dump(
             {"goal_hash": _goal_fingerprint(goal), "updated_at": datetime.now().isoformat()},
             f,
@@ -272,44 +521,55 @@ def generate_contract(
     max_tokens: int = 4096,
     reasoning_effort: str = "default",
     on_thought=None,
-    retries: int = 2,
+    abort_ctrl: AbortController | None = None,
+    output_dir: str = DEFAULT_OUTPUT_DIR,
 ) -> str:
-    contract_tokens = max(256, int(max_tokens))
-    log(f"Generating dynamic architecture contract (max_tokens={contract_tokens})...")
+    tokens = max(512, int(max_tokens))
     system_prompt = (
-        "You are a principal software architect. Create a concise, authoritative "
-        "BUILD_CONTRACT tailored strictly to the user's goal and tech stack so all "
-        f"files stay compatible. Include: (1) target file layout (<= {max_tasks} files), "
-        "(2) exact module/import/include paths, (3) shared data structures, schemas, "
-        "or public APIs/signatures, (4) ownership, error, and edge-case rules, "
-        "(5) build and verification commands. No filler."
+        "You are a principal software architect. Output a concise, authoritative "
+        "BUILD_CONTRACT with exact file layout, include/import paths, struct/type "
+        "definitions, function signatures, ownership rules, and compile command. "
+        "No prose essays or ASCII trees."
     )
-
     last_err = None
-    for attempt in range(1, retries + 1):
+    for retry_idx in range(LENGTH_RETRY_ATTEMPTS + 1):
+        if abort_ctrl and abort_ctrl.is_aborted:
+            raise GenerationAborted("Generation aborted by user.")
+        log(f"Generating BUILD_CONTRACT.md (attempt {retry_idx + 1}, max_tokens={tokens})...", output_dir)
         payload = _build_payload(
             model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": goal[:2000]},
+                {"role": "user", "content": f"Max files: {max_tasks}\nGoal:\n{goal[:2400]}"},
             ],
             temperature=0.15,
-            max_tokens=contract_tokens,
+            max_tokens=tokens,
             stream=True,
             reasoning_effort=reasoning_effort,
         )
         try:
-            with open_chat(payload, api_url=api_url) as resp:
-                raw = _consume_stream(resp, on_thought=on_thought, print_progress=False)
-            contract = strip_thinking(raw).strip()
-            save_contract(goal, contract)
-            log(f"Saved dynamic {CONTRACT_FILE} ({len(contract)} chars).")
-            return contract
+            resp = open_chat(payload, api_url=api_url, retries=3, abort_ctrl=abort_ctrl, output_dir=output_dir)
+            raw, finish_reason = _consume_stream(resp, on_thought=on_thought, abort_ctrl=abort_ctrl)
+            cleaned = strip_thinking(raw).strip()
+            if finish_reason == "length" or len(cleaned) < 40:
+                last_err = LengthTruncatedError(
+                    f"Contract hit finish={finish_reason or 'length'} ({len(cleaned)} chars)"
+                )
+                tokens = min(MAX_TOKEN_CEILING, tokens + LENGTH_RETRY_STEP)
+                log(f"  [length-retry] {last_err}; escalating max_tokens -> {tokens}", output_dir)
+                continue
+            save_contract(goal, cleaned, output_dir=output_dir)
+            log(f"Saved BUILD_CONTRACT.md ({len(cleaned)} chars).", output_dir)
+            return cleaned
+        except GenerationAborted:
+            raise
         except Exception as e:
+            if abort_ctrl and abort_ctrl.is_aborted:
+                raise GenerationAborted("Generation aborted by user.") from e
             last_err = e
-            log(f"Contract attempt {attempt}/{retries} failed: {e}")
-            time.sleep(4)
-    raise RuntimeError(f"Failed to generate {CONTRACT_FILE}: {last_err}")
+            log(f"Contract attempt failed: {e}", output_dir)
+            time.sleep(3)
+    raise RuntimeError(f"Failed to generate BUILD_CONTRACT.md: {last_err}")
 
 
 def ensure_contract(
@@ -320,10 +580,12 @@ def ensure_contract(
     max_tokens: int = 4096,
     reasoning_effort: str = "default",
     on_thought=None,
+    abort_ctrl: AbortController | None = None,
     force: bool = False,
+    output_dir: str = DEFAULT_OUTPUT_DIR,
 ) -> str:
     if not force:
-        existing = load_contract(goal=goal)
+        existing = load_contract(goal=goal, output_dir=output_dir)
         if existing:
             return existing
     return generate_contract(
@@ -334,6 +596,8 @@ def ensure_contract(
         max_tokens=max_tokens,
         reasoning_effort=reasoning_effort,
         on_thought=on_thought,
+        abort_ctrl=abort_ctrl,
+        output_dir=output_dir,
     )
 
 
@@ -361,6 +625,57 @@ def _topo_sort_tasks(tasks: list[dict]) -> list[dict]:
     return ordered
 
 
+def _coherent_split_tasks(raw_tasks: list[dict], max_tasks: int) -> list[dict]:
+    seen = set()
+    normalized = []
+    for item in raw_tasks[: max_tasks * 2]:
+        path = str(item.get("path", "")).strip().replace("\\", "/").lstrip("./")
+        if not path or os.path.isabs(path) or ".." in path.split("/") or path in seen:
+            continue
+        seen.add(path)
+        ctx = []
+        for c in item.get("context_files", []):
+            c_norm = str(c).strip().replace("\\", "/").lstrip("./")
+            if c_norm and c_norm != path and c_norm not in ctx:
+                ctx.append(c_norm)
+        for ext, hdr_ext in ((".c", ".h"), (".cpp", ".hpp"), (".cc", ".h")):
+            if path.endswith(ext):
+                base = path[: -len(ext)]
+                candidates = [f"{base}{hdr_ext}", f"include/{os.path.basename(base)}{hdr_ext}"]
+                for cand in candidates:
+                    if cand in seen and cand not in ctx:
+                        ctx.insert(0, cand)
+        desc = " ".join(str(item.get("prompt", "")).strip().split())[:110] or f"Implement {path}"
+        normalized.append(
+            {
+                "path": path,
+                "context_files": ctx,
+                "prompt": desc,
+                "status": "pending",
+            }
+        )
+
+    def priority(t: dict) -> tuple[int, str]:
+        p = t["path"]
+        if p.endswith((".h", ".hpp", ".hxx")):
+            return (0, p)
+        if p.lower() in ("makefile", "cmakelists.txt", "meson.build"):
+            return (1, p)
+        if p.endswith(("main.c", "main.cpp", "app.py")):
+            return (3, p)
+        return (2, p)
+
+    normalized.sort(key=priority)
+    ordered = _topo_sort_tasks(normalized)[:max_tasks]
+
+    allowed = set()
+    for t in ordered:
+        filtered = [c for c in t["context_files"] if c in allowed]
+        t["context_files"] = filtered[:4]
+        allowed.add(t["path"])
+    return ordered
+
+
 def plan_tasks_synced(
     prompt: str,
     max_tasks: int = 12,
@@ -370,117 +685,10 @@ def plan_tasks_synced(
     reasoning_effort: str = "default",
     on_thought=None,
     stream: bool = True,
+    abort_ctrl: AbortController | None = None,
+    output_dir: str = DEFAULT_OUTPUT_DIR,
 ) -> list[dict]:
     contract = ensure_contract(
-        prompt,
-        max_tasks=max_tasks,
-        api_url=api_url,
-        model=model,
-        max_tokens=min(max(1024, int(max_tokens)), PLAN_MAX_TOKENS),
-        reasoning_effort=reasoning_effort,
-        on_thought=on_thought,
-        force=False,
-    )
-    plan_tokens = min(max(1024, int(max_tokens)), PLAN_MAX_TOKENS)
-    log(f"Planning compact task queue (max_tokens={plan_tokens}, max_tasks={max_tasks})...")
-    time.sleep(2)
-
-    system_prompt = (
-        "Output ONLY a raw JSON array (no markdown, no explanation). "
-        f"Max {max_tasks} items. Each item: "
-        '{"path":"...","context_files":["..."],"prompt":"<=6 words"}. '
-        "Headers before .c files. Max 2 context_files per item."
-    )
-    user_prompt = (
-        f"Goal: {prompt[:600]}\n"
-        f"Contract:\n{_compact_contract_for_plan(contract, 1800)}"
-    )
-
-    def _request_plan(use_stream: bool, user_msg: str, max_tok: int) -> str:
-        payload = _build_payload(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_msg},
-            ],
-            temperature=0.1,
-            max_tokens=max_tok,
-            stream=use_stream,
-            reasoning_effort=reasoning_effort,
-        )
-        with open_chat(payload, api_url=api_url) as resp:
-            if use_stream:
-                return _consume_stream(resp, on_thought=on_thought, print_progress=False)
-            body = json.loads(resp.read().decode("utf-8"))
-            msg = (body.get("choices") or [{}])[0].get("message", {})
-            return msg.get("content") or ""
-
-    try:
-        content = _request_plan(stream, user_prompt, plan_tokens)
-    except Exception as e:
-        err_s = str(e)
-        if "500" not in err_s and "503" not in err_s:
-            raise
-        log("Planner hit 500/503; retrying with compact contract & non-streaming mode...")
-        time.sleep(5)
-        tiny_prompt = f"Goal:\n{prompt[:400]}\n\nContract:\n{_compact_contract_for_plan(contract, 1200)}"
-        content = _request_plan(False, tiny_prompt, plan_tokens)
-
-    raw_tasks = extract_json_array(content)[:max_tasks]
-    seen_paths = set()
-    normalized = []
-
-    for item in raw_tasks:
-        path = str(item.get("path", "")).strip().replace("\\", "/")
-        if not path or os.path.isabs(path) or ".." in path.split("/") or path in seen_paths:
-            continue
-        seen_paths.add(path)
-        ctx = []
-        for c in item.get("context_files", []):
-            c_norm = str(c).strip().replace("\\", "/")
-            if c_norm and c_norm != path and c_norm not in ctx:
-                ctx.append(c_norm)
-        desc = " ".join(str(item.get("prompt", "")).strip().split())[:80] or f"Implement {path}"
-        normalized.append(
-            {
-                "path": path,
-                "context_files": ctx[:2],
-                "prompt": desc,
-                "status": "pending",
-            }
-        )
-
-    if not normalized:
-        raise ValueError("No valid relative file paths in planner output.")
-
-    ordered = _topo_sort_tasks(normalized)
-    allowed = set()
-    for t in ordered:
-        filtered = []
-        for c in t["context_files"]:
-            if c not in allowed:
-                continue
-            header_equiv = c[:-2] + ".h" if c.endswith(".c") else None
-            if header_equiv and header_equiv in allowed:
-                continue
-            filtered.append(c)
-        t["context_files"] = filtered[:2]
-        allowed.add(t["path"])
-
-    return ordered
-
-
-def plan_tasks(
-    prompt: str,
-    max_tasks: int = 12,
-    api_url: str = API_URL,
-    model: str = MODEL,
-    max_tokens: int = 4096,
-    reasoning_effort: str = "default",
-    on_thought=None,
-    stream: bool = True,
-) -> list[dict]:
-    return plan_tasks_synced(
         prompt,
         max_tasks=max_tasks,
         api_url=api_url,
@@ -488,68 +696,269 @@ def plan_tasks(
         max_tokens=max_tokens,
         reasoning_effort=reasoning_effort,
         on_thought=on_thought,
-        stream=stream,
+        abort_ctrl=abort_ctrl,
+        force=False,
+        output_dir=output_dir,
+    )
+    tokens = min(max(1024, int(max_tokens)), max(PLAN_MAX_TOKENS, int(max_tokens)))
+    system_prompt = (
+        "Output ONLY a compact JSON array (no markdown, no explanation). "
+        f"Exactly at most {max_tasks} items. Each item: "
+        '{"path":"...","context_files":["..."],"prompt":"concise scope"}. '
+        "Headers before implementations. Only reference earlier files in context_files."
+    )
+    user_prompt = (
+        f"Goal: {prompt[:700]}\n"
+        f"Contract:\n{_compact_contract_for_plan(contract, 2200)}"
     )
 
+    last_err = None
+    for retry_idx in range(LENGTH_RETRY_ATTEMPTS + 1):
+        if abort_ctrl and abort_ctrl.is_aborted:
+            raise GenerationAborted("Generation aborted by user.")
+        log(f"Planning tasks (attempt {retry_idx + 1}, max_tokens={tokens})...", output_dir)
+        payload = _build_payload(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.1,
+            max_tokens=tokens,
+            stream=stream,
+            reasoning_effort=reasoning_effort,
+        )
+        try:
+            resp = open_chat(payload, api_url=api_url, retries=3, abort_ctrl=abort_ctrl, output_dir=output_dir)
+            if stream:
+                content, finish_reason = _consume_stream(resp, on_thought=on_thought, abort_ctrl=abort_ctrl)
+            else:
+                try:
+                    body = json.loads(resp.read().decode("utf-8"))
+                finally:
+                    if abort_ctrl:
+                        abort_ctrl.clear_response(resp)
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                choice = (body.get("choices") or [{}])[0]
+                finish_reason = str(choice.get("finish_reason") or "")
+                content = (choice.get("message") or {}).get("content") or ""
+            raw_tasks = extract_json_array(content)
+            ordered = _coherent_split_tasks(raw_tasks, max_tasks=max_tasks)
+            if not ordered:
+                raise ValueError("No valid relative file paths in planner output.")
+            if finish_reason == "length" and len(ordered) < max_tasks and retry_idx < LENGTH_RETRY_ATTEMPTS:
+                tokens = min(MAX_TOKEN_CEILING, tokens + LENGTH_RETRY_STEP)
+                log(f"  [length-retry] Plan truncated; escalating max_tokens -> {tokens}", output_dir)
+                continue
+            return ordered
+        except GenerationAborted:
+            raise
+        except Exception as e:
+            if abort_ctrl and abort_ctrl.is_aborted:
+                raise GenerationAborted("Generation aborted by user.") from e
+            last_err = e
+            tokens = min(MAX_TOKEN_CEILING, tokens + LENGTH_RETRY_STEP)
+            log(f"Planner attempt failed ({e}); escalating max_tokens -> {tokens}", output_dir)
+            time.sleep(3)
+    raise RuntimeError(f"Planning failed: {last_err}")
 
-def build_context_blob(ctx_files: list[str], contract_text: str) -> str:
+
+def extract_symbol_summary(file_path: str, max_lines: int = 45) -> str:
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return ""
+    sigs = []
+    for ln in lines:
+        s = ln.strip()
+        if not s or s.startswith(("//", "/*", "*")):
+            continue
+        if re.match(
+            r"^(typedef\b|struct\s+\w+\s*\{|enum\s+\w+\s*\{|#define\s+\w+|extern\b|"
+            r"(?:static\s+)?(?:inline\s+)?(?:const\s+)?[A-Za-z_][\w\s\*]*\s+[A-Za-z_]\w*\s*\([^;]*\)\s*[;\{]?$)",
+            s,
+        ):
+            sigs.append(s[:160])
+            if len(sigs) >= max_lines:
+                break
+    return "\n".join(sigs)
+
+
+def update_symbols_manifest(output_dir: str, rel_path: str) -> None:
+    paths = project_paths(output_dir)
+    full = os.path.join(paths["root"], rel_path)
+    summary = extract_symbol_summary(full)
+    manifest = {}
+    if os.path.exists(paths["symbols"]):
+        try:
+            with open(paths["symbols"], "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception:
+            manifest = {}
+    manifest[rel_path] = summary
+    with open(paths["symbols"], "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+
+
+def build_context_blob(
+    ctx_files: list[str],
+    contract_text: str,
+    output_dir: str = DEFAULT_OUTPUT_DIR,
+) -> str:
+    paths = project_paths(output_dir)
     parts = []
     used = 0
+
     if contract_text:
-        snippet = _compact_contract_for_plan(contract_text, 1600)
-        parts.append(f"\n--- {CONTRACT_FILE} (excerpt) ---\n{snippet}\n")
+        snippet = _compact_contract_for_plan(contract_text, 1800)
+        parts.append(f"\n--- {CONTRACT_FILENAME} (excerpt) ---\n{snippet}\n")
         used += len(snippet)
 
+    manifest = {}
+    if os.path.exists(paths["symbols"]):
+        try:
+            with open(paths["symbols"], "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception:
+            manifest = {}
+
     for cf in ctx_files:
-        if used >= MAX_CONTEXT_CHARS_TOTAL or not os.path.exists(cf):
+        full_cf = os.path.join(paths["root"], cf)
+        if not os.path.exists(full_cf):
             continue
-        with open(cf, "r", encoding="utf-8", errors="replace") as f:
+        with open(full_cf, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
         room = min(MAX_CONTEXT_CHARS_PER_FILE, MAX_CONTEXT_CHARS_TOTAL - used)
-        if room <= 200:
+        if room <= 250:
             break
-        parts.append(f"\n--- {cf} ---\n{content[:room]}\n")
-        used += room
+        if len(content) > room and cf in manifest and manifest[cf]:
+            hdr = f"\n--- {cf} (symbols + head) ---\n{manifest[cf]}\n\n{content[: max(400, room // 2)]}\n"
+            parts.append(hdr)
+            used += len(hdr)
+        else:
+            chunk = content[:room]
+            parts.append(f"\n--- {cf} ---\n{chunk}\n")
+            used += len(chunk)
     return "".join(parts)
 
 
-def stream_file_generation(
+def generate_file_with_length_escalation(
     system_prompt: str,
     user_prompt: str,
-    max_tokens: int = 4096,
+    base_max_tokens: int = 4096,
     api_url: str = API_URL,
     model: str = MODEL,
     reasoning_effort: str = "default",
     on_chunk=None,
     on_thought=None,
-) -> str:
-    payload = _build_payload(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.2,
-        max_tokens=max(256, int(max_tokens)),
-        stream=True,
-        reasoning_effort=reasoning_effort,
-    )
-    with open_chat(payload, api_url=api_url) as resp:
-        return _consume_stream(
+    on_retry=None,
+    abort_ctrl: AbortController | None = None,
+    output_dir: str = DEFAULT_OUTPUT_DIR,
+) -> tuple[str, int]:
+    tokens = max(512, int(base_max_tokens))
+    last_raw = ""
+    last_reason = ""
+
+    for attempt in range(LENGTH_RETRY_ATTEMPTS + 1):
+        if abort_ctrl and abort_ctrl.is_aborted:
+            raise GenerationAborted("Generation aborted by user.")
+        payload = _build_payload(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+            max_tokens=tokens,
+            stream=True,
+            reasoning_effort=reasoning_effort,
+        )
+        resp = open_chat(payload, api_url=api_url, retries=3, abort_ctrl=abort_ctrl, output_dir=output_dir)
+        raw, finish_reason = _consume_stream(
             resp,
             on_chunk=on_chunk,
             on_thought=on_thought,
             print_progress=(on_chunk is None),
+            abort_ctrl=abort_ctrl,
         )
+        last_raw = raw
+        last_reason = finish_reason
+        code, closed = extract_code(raw)
+
+        if finish_reason == "length" or (not closed and len(code.strip()) < MIN_OUTPUT_CHARS):
+            if attempt < LENGTH_RETRY_ATTEMPTS:
+                next_tokens = min(MAX_TOKEN_CEILING, tokens + LENGTH_RETRY_STEP)
+                log(
+                    f"  [length-retry {attempt + 1}/{LENGTH_RETRY_ATTEMPTS}] "
+                    f"finish={finish_reason or 'truncated'}; escalating max_tokens {tokens} -> {next_tokens}",
+                    output_dir,
+                )
+                if on_retry:
+                    on_retry(attempt + 1, LENGTH_RETRY_ATTEMPTS, tokens, next_tokens)
+                tokens = next_tokens
+                continue
+            raise LengthTruncatedError(
+                f"Exceeded {LENGTH_RETRY_ATTEMPTS} length retries (final max_tokens={tokens}, finish={last_reason})"
+            )
+
+        if len(code.strip()) < MIN_OUTPUT_CHARS:
+            raise ValueError("Empty/collapsed code output")
+        return code, tokens
+
+    code, _ = extract_code(last_raw)
+    if len(code.strip()) < MIN_OUTPUT_CHARS:
+        raise LengthTruncatedError(f"Empty output after finish={last_reason}")
+    return code, tokens
 
 
-def save_plan(goal: str, tasks: list[dict]) -> None:
-    with open(PLAN_FILE, "w", encoding="utf-8") as f:
+def save_plan(goal: str, tasks: list[dict], output_dir: str = DEFAULT_OUTPUT_DIR) -> None:
+    paths = project_paths(output_dir)
+    os.makedirs(paths["root"], exist_ok=True)
+    with open(paths["plan"], "w", encoding="utf-8") as f:
         json.dump({"goal": goal, "tasks": tasks}, f, indent=2)
 
 
+def load_plan(output_dir: str = DEFAULT_OUTPUT_DIR) -> tuple[str, list[dict]]:
+    paths = project_paths(output_dir)
+    if not os.path.exists(paths["plan"]):
+        return "", []
+    with open(paths["plan"], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data.get("goal", ""), data.get("tasks", [])
+
+
+def run_compile_check(output_dir: str = DEFAULT_OUTPUT_DIR) -> tuple[bool, str]:
+    root = os.path.abspath(output_dir or DEFAULT_OUTPUT_DIR)
+    c_files = []
+    for dirpath, _, filenames in os.walk(root):
+        for fn in filenames:
+            if fn.endswith((".c", ".cpp")):
+                c_files.append(os.path.join(dirpath, fn))
+    if c_files:
+        compiler = "gcc" if shutil_which("gcc") else ("clang" if shutil_which("clang") else None)
+        if not compiler:
+            return False, "No gcc/clang found in PATH for syntax check."
+        cmd = [compiler, "-fsyntax-only", "-Wall", "-Wextra", f"-I{os.path.join(root, 'include')}", *c_files[:20]]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        out = (proc.stdout + "\n" + proc.stderr).strip()
+        return proc.returncode == 0, out or f"Exit {proc.returncode}"
+    return True, "No C/C++ source files found to syntax-check."
+
+
+def shutil_which(cmd: str) -> str | None:
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        cand = os.path.join(p, cmd)
+        if os.path.isfile(cand) or os.path.isfile(cand + ".exe"):
+            return cand
+    return None
+
+
 def render_progress(tasks: list[dict]) -> str:
-    done = sum(1 for t in tasks if t["status"] == "done")
+    done = sum(1 for t in tasks if t.get("status") == "done")
     total = len(tasks)
     pct = int((done / total) * 100) if total else 0
     bar = "#" * (pct // 5) + "-" * (20 - pct // 5)
@@ -564,7 +973,12 @@ def execute_tasks(
     model: str = MODEL,
     max_tasks: int = 12,
     reasoning_effort: str = "default",
-) -> None:
+    output_dir: str = DEFAULT_OUTPUT_DIR,
+    abort_ctrl: AbortController | None = None,
+    halt_on_failure: bool = True,
+) -> bool:
+    paths = project_paths(output_dir)
+    os.makedirs(paths["root"], exist_ok=True)
     contract_text = ensure_contract(
         goal,
         max_tasks=max_tasks,
@@ -572,61 +986,84 @@ def execute_tasks(
         model=model,
         max_tokens=max_tokens,
         reasoning_effort=reasoning_effort,
+        abort_ctrl=abort_ctrl,
         force=False,
+        output_dir=output_dir,
     )
 
     system_prompt = (
-        "You are an expert developer. Follow the contract strictly. Output ONLY the "
-        "complete file content inside a single fenced code block. No commentary before "
-        "or after. Keep comments concise."
+        "You are an expert systems developer. Follow BUILD_CONTRACT strictly. "
+        "Output ONLY the complete file inside a single fenced code block. "
+        "Keep every type, struct field, and function signature compatible with context files."
     )
-    log(f"Goal: {goal}")
+    log(f"Output dir: {paths['root']} | Goal: {goal[:160]}", output_dir)
+
     for i, task in enumerate(tasks, 1):
-        out_path = task["path"]
+        if abort_ctrl and abort_ctrl.is_aborted:
+            log("Aborted by user.", output_dir)
+            return False
+
+        rel_path = task["path"]
+        full_path = os.path.join(paths["root"], rel_path)
         if (
-            task["status"] == "done"
-            and os.path.exists(out_path)
-            and os.path.getsize(out_path) >= MIN_OUTPUT_CHARS
+            task.get("status") == "done"
+            and os.path.exists(full_path)
+            and os.path.getsize(full_path) >= MIN_OUTPUT_CHARS
         ):
-            log(f"{render_progress(tasks)} ({i}/{len(tasks)}) SKIP {out_path}")
+            update_symbols_manifest(output_dir, rel_path)
+            log(f"{render_progress(tasks)} ({i}/{len(tasks)}) SKIP {rel_path}", output_dir)
             continue
 
-        log(f"{render_progress(tasks)} ({i}/{len(tasks)}) BUILD {out_path} (max_tokens={max_tokens})")
-        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        log(f"{render_progress(tasks)} ({i}/{len(tasks)}) BUILD {rel_path} (max_tokens={max_tokens})", output_dir)
+        os.makedirs(os.path.dirname(full_path) or paths["root"], exist_ok=True)
 
-        ctx_blob = build_context_blob(task.get("context_files", []), contract_text)
-        user_prompt = f"Project goal: {goal}\nTask: {task['prompt']}\n{ctx_blob}"
+        ctx_blob = build_context_blob(task.get("context_files", []), contract_text, output_dir=output_dir)
+        user_prompt = f"Project goal: {goal[:1500]}\nTarget file: {rel_path}\nTask: {task['prompt']}\n{ctx_blob}"
         t0 = time.time()
         try:
-            raw = stream_file_generation(
+            code, used_tokens = generate_file_with_length_escalation(
                 system_prompt,
                 user_prompt,
-                max_tokens=max_tokens,
+                base_max_tokens=max_tokens,
                 api_url=api_url,
                 model=model,
                 reasoning_effort=reasoning_effort,
+                abort_ctrl=abort_ctrl,
+                output_dir=output_dir,
             )
-            code = extract_code(raw)
-            if len(code.strip()) < MIN_OUTPUT_CHARS:
-                raise ValueError("Empty/collapsed code output")
-            with open(out_path, "w", encoding="utf-8") as f:
+            with open(full_path, "w", encoding="utf-8") as f:
                 f.write(code)
+            update_symbols_manifest(output_dir, rel_path)
             task["status"] = "done"
-            save_plan(goal, tasks)
-            log(f"{render_progress(tasks)} DONE {out_path} ({len(code)}B, {time.time() - t0:.1f}s)")
+            save_plan(goal, tasks, output_dir=output_dir)
+            log(
+                f"{render_progress(tasks)} DONE {rel_path} ({len(code)}B, tokens={used_tokens}, {time.time() - t0:.1f}s)",
+                output_dir,
+            )
+        except GenerationAborted:
+            save_plan(goal, tasks, output_dir=output_dir)
+            log(f"Stopped during {rel_path}.", output_dir)
+            return False
         except Exception as e:
             task["status"] = "failed"
-            save_plan(goal, tasks)
-            log(f"{render_progress(tasks)} FAIL {out_path}: {e}")
+            save_plan(goal, tasks, output_dir=output_dir)
+            log(f"{render_progress(tasks)} FAIL {rel_path}: {e}", output_dir)
+            if halt_on_failure:
+                log("Halting queue to preserve cross-file coherence. Fix/retry this file before continuing.", output_dir)
+                return False
+    return True
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Modular autonomous builder for Extensa.")
     parser.add_argument("prompt", nargs="?", help="Goal prompt to plan and build.")
     parser.add_argument("--prompt-file", help="Read goal prompt from a text/markdown file.")
+    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, help="Target output directory.")
     parser.add_argument("--resume", action="store_true", help="Resume existing auto_plan.json.")
     parser.add_argument("--plan-only", action="store_true", help="Generate auto_plan.json and exit.")
     parser.add_argument("--rebuild-contract", action="store_true", help="Force regenerate BUILD_CONTRACT.md.")
+    parser.add_argument("--continue-on-error", action="store_true", help="Do not halt queue on file failure.")
+    parser.add_argument("--no-auto-restart", action="store_true", help="Disable auto-restarting Extensa on OOM.")
     parser.add_argument("--max-tasks", type=int, default=12)
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument(
@@ -635,18 +1072,23 @@ def main() -> None:
         default="default",
     )
     args = parser.parse_args()
+    global AUTO_RESTART_ON_OOM
+    if args.no_auto_restart:
+        AUTO_RESTART_ON_OOM = False
 
-    if args.resume and os.path.exists(PLAN_FILE):
-        with open(PLAN_FILE, "r", encoding="utf-8") as f:
-            saved = json.load(f)
-        goal, tasks = saved["goal"], saved["tasks"]
+    abort_ctrl = AbortController()
+
+    if args.resume and os.path.exists(project_paths(args.output_dir)["plan"]):
+        goal, tasks = load_plan(args.output_dir)
         if args.rebuild_contract:
             ensure_contract(
                 goal,
                 max_tasks=args.max_tasks,
                 max_tokens=args.max_tokens,
                 reasoning_effort=args.reasoning_effort,
+                abort_ctrl=abort_ctrl,
                 force=True,
+                output_dir=args.output_dir,
             )
     else:
         goal = args.prompt
@@ -662,23 +1104,26 @@ def main() -> None:
             max_tasks=args.max_tasks,
             max_tokens=args.max_tokens,
             reasoning_effort=args.reasoning_effort,
+            abort_ctrl=abort_ctrl,
+            output_dir=args.output_dir,
         )
-        save_plan(goal, tasks)
-        log(f"Planned {len(tasks)} tasks -> {PLAN_FILE}")
-        for idx, t in enumerate(tasks, 1):
-            log(f"  {idx}. {t['path']} (ctx: {t['context_files']})")
+        save_plan(goal, tasks, output_dir=args.output_dir)
+        log(f"Planned {len(tasks)} tasks.", args.output_dir)
 
     if args.plan_only:
         return
 
-    execute_tasks(
+    ok = execute_tasks(
         goal,
         tasks,
         max_tokens=args.max_tokens,
         max_tasks=args.max_tasks,
         reasoning_effort=args.reasoning_effort,
+        output_dir=args.output_dir,
+        abort_ctrl=abort_ctrl,
+        halt_on_failure=not args.continue_on_error,
     )
-    log(f"Finished {render_progress(tasks)}")
+    log(f"Finished ({'OK' if ok else 'STOPPED'}) {render_progress(tasks)}", args.output_dir)
 
 
 if __name__ == "__main__":

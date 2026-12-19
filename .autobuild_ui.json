@@ -1,0 +1,11 @@
+{
+  "api_url": "http://127.0.0.1:8087/v1/chat/completions",
+  "model": "qwen4-35b-a3b",
+  "effort": "default",
+  "max_tasks": 10,
+  "max_tokens": 4096,
+  "output_dir": "D:\\Ai projs\\large test",
+  "show_thoughts": true,
+  "clear_thoughts": true,
+  "halt_on_fail": true
+}

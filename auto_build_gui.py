@@ -9,214 +9,141 @@ import auto_build as ab
 
 UI_STATE_FILE = ".autobuild_ui.json"
 
-PALETTE = {
-    "bg": "#0f172a",
-    "surface": "#1e293b",
-    "surface_alt": "#162032",
-    "border": "#334155",
-    "text": "#e2e8f0",
-    "muted": "#94a3b8",
+THEME = {
+    "bg": "#0b1020",
+    "panel": "#131b2e",
+    "panel_alt": "#1a2540",
+    "border": "#2a3a5e",
+    "text": "#e6edf7",
+    "muted": "#8fa3c4",
     "accent": "#38bdf8",
-    "accent_hover": "#0ea5e9",
-    "success": "#22c55e",
+    "accent_dark": "#0369a1",
+    "ok": "#22c55e",
     "warn": "#f59e0b",
-    "danger": "#ef4444",
-    "editor_bg": "#0b1120",
+    "err": "#ef4444",
+    "editor": "#070b16",
 }
 
 
 class AutoBuildGUI(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("Extensa Overnight Builder — Studio")
-        self.geometry("1180x820")
-        self.minsize(920, 640)
+        self.title("Extensa Overnight Builder — Studio v2")
+        self.geometry("1320x880")
+        self.minsize(1020, 680)
 
         self.events: queue.Queue = queue.Queue()
-        self.stop_event = threading.Event()
+        self.abort_ctrl = ab.AbortController()
         self.worker: threading.Thread | None = None
         self.tasks: list[dict] = []
         self.current_goal: str = ""
-        self.active_file_chars: int = 0
-        self.active_file_elapsed: float = 0.0
 
         self._apply_theme()
         self._build_ui()
+        self._bind_shortcuts()
         self._load_ui_state()
-        self._load_existing_plan_if_present()
-        self._load_contract_into_editor()
-        self.after(100, self._poll_events)
+        self._reload_workspace()
+        self.after(90, self._poll_events)
 
     def _apply_theme(self) -> None:
-        self.configure(bg=PALETTE["bg"])
+        self.configure(bg=THEME["bg"])
         style = ttk.Style(self)
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
 
-        style.configure(".", background=PALETTE["bg"], foreground=PALETTE["text"], font=("Segoe UI", 9))
-        style.configure("TFrame", background=PALETTE["bg"])
-        style.configure("Card.TFrame", background=PALETTE["surface"], relief="flat")
-        style.configure(
-            "TLabelframe",
-            background=PALETTE["surface"],
-            foreground=PALETTE["accent"],
-            bordercolor=PALETTE["border"],
-            relief="solid",
-            borderwidth=1,
-        )
-        style.configure("TLabelframe.Label", background=PALETTE["surface"], foreground=PALETTE["accent"], font=("Segoe UI Semibold", 9))
-        style.configure("TLabel", background=PALETTE["surface"], foreground=PALETTE["text"])
-        style.configure("Header.TLabel", background=PALETTE["bg"], foreground=PALETTE["text"], font=("Segoe UI Semibold", 13))
-        style.configure("Muted.TLabel", background=PALETTE["bg"], foreground=PALETTE["muted"], font=("Segoe UI", 9))
-        style.configure("Status.TLabel", background=PALETTE["bg"], foreground=PALETTE["accent"], font=("Segoe UI Semibold", 9))
+        style.configure(".", background=THEME["bg"], foreground=THEME["text"], font=("Segoe UI", 9))
+        style.configure("TFrame", background=THEME["bg"])
+        style.configure("TLabelframe", background=THEME["panel"], foreground=THEME["accent"], bordercolor=THEME["border"], relief="solid", borderwidth=1)
+        style.configure("TLabelframe.Label", background=THEME["panel"], foreground=THEME["accent"], font=("Segoe UI Semibold", 9))
+        style.configure("TLabel", background=THEME["panel"], foreground=THEME["text"])
+        style.configure("Title.TLabel", background=THEME["bg"], foreground=THEME["text"], font=("Segoe UI Semibold", 14))
+        style.configure("Badge.TLabel", background=THEME["panel_alt"], foreground=THEME["accent"], padding=(8, 3), font=("Consolas", 9))
+        style.configure("Muted.TLabel", background=THEME["bg"], foreground=THEME["muted"], font=("Segoe UI", 9))
+        style.configure("Status.TLabel", background=THEME["bg"], foreground=THEME["accent"], font=("Segoe UI Semibold", 9))
 
-        style.configure(
-            "TEntry",
-            fieldbackground=PALETTE["editor_bg"],
-            foreground=PALETTE["text"],
-            insertcolor=PALETTE["accent"],
-            bordercolor=PALETTE["border"],
-        )
-        style.configure(
-            "TSpinbox",
-            fieldbackground=PALETTE["editor_bg"],
-            foreground=PALETTE["text"],
-            arrowcolor=PALETTE["text"],
-            bordercolor=PALETTE["border"],
-        )
-        style.configure(
-            "TCombobox",
-            fieldbackground=PALETTE["editor_bg"],
-            foreground=PALETTE["text"],
-            arrowcolor=PALETTE["text"],
-            bordercolor=PALETTE["border"],
-        )
-        style.configure(
-            "TButton",
-            background=PALETTE["surface_alt"],
-            foreground=PALETTE["text"],
-            bordercolor=PALETTE["border"],
-            padding=(10, 5),
-        )
-        style.map(
-            "TButton",
-            background=[("active", PALETTE["border"]), ("disabled", PALETTE["bg"])],
-            foreground=[("disabled", PALETTE["muted"])],
-        )
-        style.configure(
-            "Accent.TButton",
-            background="#0284c7",
-            foreground="#ffffff",
-            bordercolor="#0369a1",
-            padding=(12, 5),
-        )
-        style.map("Accent.TButton", background=[("active", PALETTE["accent_hover"]), ("disabled", PALETTE["border"])])
+        style.configure("TEntry", fieldbackground=THEME["editor"], foreground=THEME["text"], insertcolor=THEME["accent"], bordercolor=THEME["border"])
+        style.configure("TSpinbox", fieldbackground=THEME["editor"], foreground=THEME["text"], arrowcolor=THEME["text"], bordercolor=THEME["border"])
+        style.configure("TCombobox", fieldbackground=THEME["editor"], foreground=THEME["text"], arrowcolor=THEME["text"], bordercolor=THEME["border"])
 
-        style.configure("TCheckbutton", background=PALETTE["surface"], foreground=PALETTE["text"])
-        style.configure(
-            "Horizontal.TProgressbar",
-            troughcolor=PALETTE["editor_bg"],
-            background=PALETTE["accent"],
-            bordercolor=PALETTE["border"],
-        )
-        style.configure("TNotebook", background=PALETTE["surface"], bordercolor=PALETTE["border"])
-        style.configure(
-            "TNotebook.Tab",
-            background=PALETTE["surface_alt"],
-            foreground=PALETTE["muted"],
-            padding=(12, 6),
-        )
-        style.map(
-            "TNotebook.Tab",
-            background=[("selected", PALETTE["editor_bg"])],
-            foreground=[("selected", PALETTE["accent"])],
-        )
-        style.configure(
-            "Treeview",
-            background=PALETTE["editor_bg"],
-            fieldbackground=PALETTE["editor_bg"],
-            foreground=PALETTE["text"],
-            bordercolor=PALETTE["border"],
-            rowheight=24,
-        )
-        style.configure(
-            "Treeview.Heading",
-            background=PALETTE["surface_alt"],
-            foreground=PALETTE["accent"],
-            bordercolor=PALETTE["border"],
-            font=("Segoe UI Semibold", 9),
-        )
+        style.configure("TButton", background=THEME["panel_alt"], foreground=THEME["text"], bordercolor=THEME["border"], padding=(10, 5))
+        style.map("TButton", background=[("active", THEME["border"]), ("disabled", THEME["bg"])], foreground=[("disabled", THEME["muted"])])
+
+        style.configure("Primary.TButton", background="#0284c7", foreground="#ffffff", bordercolor=THEME["accent_dark"], padding=(12, 5))
+        style.map("Primary.TButton", background=[("active", THEME["accent"]), ("disabled", THEME["border"])])
+
+        style.configure("Stop.TButton", background="#991b1b", foreground="#ffffff", bordercolor="#ef4444", padding=(12, 5))
+        style.map("Stop.TButton", background=[("active", THEME["err"]), ("disabled", THEME["border"])])
+
+        style.configure("TCheckbutton", background=THEME["panel"], foreground=THEME["text"])
+        style.configure("Horizontal.TProgressbar", troughcolor=THEME["editor"], background=THEME["accent"], bordercolor=THEME["border"])
+        style.configure("TNotebook", background=THEME["panel"], bordercolor=THEME["border"])
+        style.configure("TNotebook.Tab", background=THEME["panel_alt"], foreground=THEME["muted"], padding=(14, 6))
+        style.map("TNotebook.Tab", background=[("selected", THEME["editor"])], foreground=[("selected", THEME["accent"])])
+
+        style.configure("Treeview", background=THEME["editor"], fieldbackground=THEME["editor"], foreground=THEME["text"], bordercolor=THEME["border"], rowheight=25)
+        style.configure("Treeview.Heading", background=THEME["panel_alt"], foreground=THEME["accent"], bordercolor=THEME["border"], font=("Segoe UI Semibold", 9))
         style.map("Treeview", background=[("selected", "#1d4ed8")], foreground=[("selected", "#ffffff")])
 
     def _build_ui(self) -> None:
-        header = ttk.Frame(self, padding=(14, 10))
-        header.pack(fill="x")
-        ttk.Label(header, text="Extensa Overnight Builder", style="Header.TLabel").pack(side="left")
-        self.telemetry_var = tk.StringVar(value="0 chars | 0.0s")
-        ttk.Label(header, textvariable=self.telemetry_var, style="Muted.TLabel").pack(side="right")
+        top_bar = ttk.Frame(self, padding=(14, 10))
+        top_bar.pack(fill="x")
+        ttk.Label(top_bar, text="Extensa Overnight Builder", style="Title.TLabel").pack(side="left")
+        self.telemetry_badge = ttk.Label(top_bar, text="0 chars | 0.0s | tok: --", style="Badge.TLabel")
+        self.telemetry_badge.pack(side="right")
 
-        cfg = ttk.LabelFrame(self, text="Endpoint & Generation Controls", padding=10)
+        cfg = ttk.LabelFrame(self, text="Endpoint, Output & Budget", padding=10)
         cfg.pack(fill="x", padx=14, pady=(0, 8))
 
         ttk.Label(cfg, text="API URL:").grid(row=0, column=0, sticky="w")
         self.url_var = tk.StringVar(value=ab.API_URL)
-        ttk.Entry(cfg, textvariable=self.url_var, width=36).grid(row=0, column=1, padx=(4, 12), sticky="ew")
+        ttk.Entry(cfg, textvariable=self.url_var, width=30).grid(row=0, column=1, padx=(4, 10), sticky="ew")
 
         ttk.Label(cfg, text="Model:").grid(row=0, column=2, sticky="w")
         self.model_var = tk.StringVar(value=ab.MODEL)
-        ttk.Entry(cfg, textvariable=self.model_var, width=18).grid(row=0, column=3, padx=(4, 12), sticky="ew")
+        ttk.Entry(cfg, textvariable=self.model_var, width=16).grid(row=0, column=3, padx=(4, 10), sticky="ew")
 
         ttk.Label(cfg, text="Effort:").grid(row=0, column=4, sticky="w")
         self.effort_var = tk.StringVar(value="default")
-        ttk.Combobox(
-            cfg,
-            textvariable=self.effort_var,
-            values=["default", "none", "low", "medium", "high"],
-            state="readonly",
-            width=10,
-        ).grid(row=0, column=5, padx=(4, 12))
+        ttk.Combobox(cfg, textvariable=self.effort_var, values=["default", "none", "low", "medium", "high"], state="readonly", width=9).grid(row=0, column=5, padx=(4, 10))
 
         ttk.Label(cfg, text="Max Tasks:").grid(row=0, column=6, sticky="w")
         self.max_tasks_var = tk.IntVar(value=12)
-        ttk.Spinbox(cfg, from_=1, to=40, textvariable=self.max_tasks_var, width=5).grid(row=0, column=7, padx=(4, 12))
+        ttk.Spinbox(cfg, from_=1, to=40, textvariable=self.max_tasks_var, width=5).grid(row=0, column=7, padx=(4, 10))
 
-        ttk.Label(cfg, text="Max Tokens:").grid(row=0, column=8, sticky="w")
+        ttk.Label(cfg, text="Base Tokens:").grid(row=0, column=8, sticky="w")
         self.max_tokens_var = tk.IntVar(value=4096)
         ttk.Spinbox(cfg, from_=512, to=32768, increment=512, textvariable=self.max_tokens_var, width=7).grid(row=0, column=9, padx=(4, 0))
 
+        ttk.Label(cfg, text="Output Dir:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.out_dir_var = tk.StringVar(value=os.path.abspath(ab.DEFAULT_OUTPUT_DIR))
+        out_entry = ttk.Entry(cfg, textvariable=self.out_dir_var)
+        out_entry.grid(row=1, column=1, columnspan=6, padx=(4, 6), pady=(8, 0), sticky="ew")
+        ttk.Button(cfg, text="Browse...", command=self._choose_output_dir).grid(row=1, column=7, pady=(8, 0))
+        ttk.Button(cfg, text="Load Dir", command=self._reload_workspace).grid(row=1, column=8, padx=(6, 0), pady=(8, 0))
+        ttk.Button(cfg, text="Open Dir", command=self._open_output_dir).grid(row=1, column=9, padx=(6, 0), pady=(8, 0))
+
         goal_card = ttk.LabelFrame(self, text="Project Goal / Spec", padding=10)
         goal_card.pack(fill="x", padx=14, pady=(0, 8))
-
-        self.prompt_text = tk.Text(
-            goal_card,
-            height=4,
-            wrap="word",
-            bg=PALETTE["editor_bg"],
-            fg=PALETTE["text"],
-            insertbackground=PALETTE["accent"],
-            relief="flat",
-            padx=8,
-            pady=6,
-            font=("Consolas", 10),
-        )
+        self.prompt_text = self._make_editor(goal_card, height=4)
         self.prompt_text.pack(fill="x")
 
-        actions = ttk.Frame(goal_card)
-        actions.pack(fill="x", pady=(8, 0))
-
-        ttk.Button(actions, text="Load Spec...", command=self._load_spec).pack(side="left")
-        self.contract_btn = ttk.Button(actions, text="Rebuild Contract", command=self._start_contract)
+        btns = ttk.Frame(goal_card)
+        btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns, text="Load Spec", command=self._load_spec).pack(side="left")
+        self.contract_btn = ttk.Button(btns, text="Rebuild Contract", command=self._start_contract)
         self.contract_btn.pack(side="left", padx=(6, 0))
-        self.plan_btn = ttk.Button(actions, text="Plan Tasks", command=self._start_plan)
+        self.plan_btn = ttk.Button(btns, text="Plan Tasks", command=self._start_plan)
         self.plan_btn.pack(side="left", padx=6)
-        self.run_btn = ttk.Button(actions, text="Start / Resume Build", style="Accent.TButton", command=self._start_build)
+        self.run_btn = ttk.Button(btns, text="Start / Resume", style="Primary.TButton", command=lambda: self._start_build(force_continue=False))
         self.run_btn.pack(side="left")
-        self.stop_btn = ttk.Button(actions, text="Stop After File", command=self._request_stop, state="disabled")
-        self.stop_btn.pack(side="left", padx=6)
-        ttk.Button(actions, text="Retry Failed", command=self._retry_failed).pack(side="left")
-        ttk.Button(actions, text="Open Folder", command=self._open_project_folder).pack(side="right")
+        self.force_btn = ttk.Button(btns, text="Force Continue", command=lambda: self._start_build(force_continue=True))
+        self.force_btn.pack(side="left", padx=6)
+        self.stop_btn = ttk.Button(btns, text="Stop Now", style="Stop.TButton", command=self._abort_now, state="disabled")
+        self.stop_btn.pack(side="left")
+        ttk.Button(btns, text="Syntax Check", command=self._start_syntax_check).pack(side="right")
+        ttk.Button(btns, text="Export Log", command=self._export_log).pack(side="right", padx=(0, 6))
 
         opts = ttk.Frame(goal_card)
         opts.pack(fill="x", pady=(6, 0))
@@ -224,8 +151,9 @@ class AutoBuildGUI(tk.Tk):
         ttk.Checkbutton(opts, text="Show AI thoughts", variable=self.show_thoughts_var).pack(side="left")
         self.clear_thoughts_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text="Clear per file", variable=self.clear_thoughts_var).pack(side="left", padx=(12, 0))
-        self.auto_switch_thoughts_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opts, text="Focus AI Thoughts on run", variable=self.auto_switch_thoughts_var).pack(side="left", padx=(12, 0))
+        self.halt_on_fail_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opts, text="Strict coherence (stop on failure)", variable=self.halt_on_fail_var).pack(side="left", padx=(12, 0))
+        ttk.Label(opts, text="Auto-escalate: +1536 tok x3 on finish=length", style="Muted.TLabel").pack(side="right")
 
         prog = ttk.Frame(self, padding=(14, 0, 14, 8))
         prog.pack(fill="x")
@@ -237,47 +165,61 @@ class AutoBuildGUI(tk.Tk):
         split = ttk.PanedWindow(self, orient="vertical")
         split.pack(fill="both", expand=True, padx=14, pady=(0, 14))
 
-        queue_card = ttk.LabelFrame(split, text="Task Queue (auto_plan.json)", padding=8)
-        q_toolbar = ttk.Frame(queue_card)
-        q_toolbar.pack(fill="x", pady=(0, 6))
+        q_card = ttk.LabelFrame(split, text="Task Queue & Inspector", padding=8)
+        q_bar = ttk.Frame(q_card)
+        q_bar.pack(fill="x", pady=(0, 6))
         self.filter_var = tk.StringVar(value="")
-        ttk.Label(q_toolbar, text="Filter:").pack(side="left")
-        filter_entry = ttk.Entry(q_toolbar, textvariable=self.filter_var, width=26)
-        filter_entry.pack(side="left", padx=6)
-        filter_entry.bind("<KeyRelease>", lambda _e: self._refresh_tree())
+        ttk.Label(q_bar, text="Filter:").pack(side="left")
+        f_entry = ttk.Entry(q_bar, textvariable=self.filter_var, width=24)
+        f_entry.pack(side="left", padx=6)
+        f_entry.bind("<KeyRelease>", lambda _e: self._refresh_tree())
 
-        ttk.Button(q_toolbar, text="Reset Selected", command=self._reset_selected_task).pack(side="left", padx=3)
-        ttk.Button(q_toolbar, text="Skip Selected", command=self._skip_selected_task).pack(side="left", padx=3)
-        ttk.Button(q_toolbar, text="Up", command=lambda: self._move_selected(-1)).pack(side="left", padx=(12, 2))
-        ttk.Button(q_toolbar, text="Down", command=lambda: self._move_selected(1)).pack(side="left", padx=2)
+        ttk.Button(q_bar, text="Refresh", command=self._reload_workspace).pack(side="left", padx=2)
+        ttk.Button(q_bar, text="Reset Selected", command=self._reset_selected).pack(side="left", padx=2)
+        ttk.Button(q_bar, text="Retry Failed", command=self._retry_failed).pack(side="left", padx=2)
+        ttk.Button(q_bar, text="Up", command=lambda: self._move_selected(-1)).pack(side="left", padx=(10, 2))
+        ttk.Button(q_bar, text="Down", command=lambda: self._move_selected(1)).pack(side="left", padx=2)
         self.queue_summary_var = tk.StringVar(value="0 / 0 done")
-        ttk.Label(q_toolbar, textvariable=self.queue_summary_var).pack(side="right")
+        ttk.Label(q_bar, textvariable=self.queue_summary_var).pack(side="right")
 
-        cols = ("status", "path", "ctx", "prompt")
-        self.tree = ttk.Treeview(queue_card, columns=cols, show="headings", height=7, selectmode="browse")
+        q_split = ttk.PanedWindow(q_card, orient="horizontal")
+        q_split.pack(fill="both", expand=True)
+
+        tree_wrap = ttk.Frame(q_split)
+        cols = ("status", "path", "ctx")
+        self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=8, selectmode="browse")
         self.tree.heading("status", text="Status")
-        self.tree.heading("path", text="Output File")
-        self.tree.heading("ctx", text="Context Files")
-        self.tree.heading("prompt", text="Task Prompt")
-        self.tree.column("status", width=95, anchor="center")
-        self.tree.column("path", width=240)
-        self.tree.column("ctx", width=260)
-        self.tree.column("prompt", width=460)
-        self.tree.tag_configure("done", foreground=PALETTE["success"])
-        self.tree.tag_configure("failed", foreground=PALETTE["danger"])
-        self.tree.tag_configure("skipped", foreground=PALETTE["warn"])
-        self.tree.tag_configure("pending", foreground=PALETTE["text"])
+        self.tree.heading("path", text="File")
+        self.tree.heading("ctx", text="Context")
+        self.tree.column("status", width=85, minwidth=70, anchor="center", stretch=False)
+        self.tree.column("path", width=240, minwidth=140, stretch=True)
+        self.tree.column("ctx", width=260, minwidth=140, stretch=True)
+        self.tree.tag_configure("done", foreground=THEME["ok"])
+        self.tree.tag_configure("failed", foreground=THEME["err"])
+        self.tree.tag_configure("pending", foreground=THEME["text"])
+        self.tree.bind("<<TreeviewSelect>>", self._on_task_select)
 
-        tree_scroll = ttk.Scrollbar(queue_card, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=tree_scroll.set)
+        vsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="both", expand=True)
-        tree_scroll.pack(side="right", fill="y")
-        split.add(queue_card, weight=1)
+        q_split.add(tree_wrap, weight=3)
+
+        inspector = ttk.Frame(q_split, padding=(10, 0, 0, 0))
+        ttk.Label(inspector, text="Task Prompt:").pack(anchor="w")
+        self.inspector_prompt = self._make_editor(inspector, height=3)
+        self.inspector_prompt.pack(fill="x", pady=(2, 6))
+        ttk.Label(inspector, text="Context Files (comma-separated):").pack(anchor="w")
+        self.inspector_ctx_var = tk.StringVar()
+        ttk.Entry(inspector, textvariable=self.inspector_ctx_var).pack(fill="x", pady=(2, 6))
+        ttk.Button(inspector, text="Save Task Edit", command=self._save_task_edit).pack(anchor="w")
+        q_split.add(inspector, weight=2)
+        split.add(q_card, weight=1)
 
         self.notebook = ttk.Notebook(split)
 
         log_tab = ttk.Frame(self.notebook, padding=8)
-        self.log_text = self._make_readonly_text(log_tab)
+        self.log_text = self._make_editor(log_tab, readonly=True)
         self.log_text.pack(fill="both", expand=True)
         self.notebook.add(log_tab, text="Live Stream & Log")
 
@@ -285,44 +227,54 @@ class AutoBuildGUI(tk.Tk):
         t_bar = ttk.Frame(thought_tab)
         t_bar.pack(fill="x", pady=(0, 6))
         ttk.Button(t_bar, text="Clear Thoughts", command=self._clear_thoughts).pack(side="left")
-        self.thought_text = self._make_readonly_text(thought_tab)
+        self.thought_text = self._make_editor(thought_tab, readonly=True)
         self.thought_text.pack(fill="both", expand=True)
         self.notebook.add(thought_tab, text="AI Thoughts")
 
         contract_tab = ttk.Frame(self.notebook, padding=8)
         c_bar = ttk.Frame(contract_tab)
         c_bar.pack(fill="x", pady=(0, 6))
-        ttk.Button(c_bar, text="Reload", command=self._load_contract_into_editor).pack(side="left")
-        ttk.Button(c_bar, text="Save Contract", style="Accent.TButton", command=self._save_contract_from_editor).pack(side="left", padx=6)
-        self.contract_text = tk.Text(
-            contract_tab,
-            wrap="word",
-            bg=PALETTE["editor_bg"],
-            fg=PALETTE["text"],
-            insertbackground=PALETTE["accent"],
-            relief="flat",
-            padx=8,
-            pady=6,
-            font=("Consolas", 10),
-        )
+        ttk.Button(c_bar, text="Reload", command=self._load_contract_editor).pack(side="left")
+        ttk.Button(c_bar, text="Save Contract", style="Primary.TButton", command=self._save_contract_editor).pack(side="left", padx=6)
+        self.contract_text = self._make_editor(contract_tab)
         self.contract_text.pack(fill="both", expand=True)
         self.notebook.add(contract_tab, text="BUILD_CONTRACT.md")
 
         split.add(self.notebook, weight=2)
 
-    def _make_readonly_text(self, parent) -> tk.Text:
+    def _make_editor(self, parent, height: int = 12, readonly: bool = False) -> tk.Text:
         txt = tk.Text(
             parent,
+            height=height,
             wrap="word",
-            state="disabled",
-            bg=PALETTE["editor_bg"],
-            fg=PALETTE["text"],
+            state="disabled" if readonly else "normal",
+            bg=THEME["editor"],
+            fg=THEME["text"],
+            insertbackground=THEME["accent"],
             relief="flat",
             padx=8,
             pady=6,
             font=("Consolas", 10),
         )
         return txt
+
+    def _bind_shortcuts(self) -> None:
+        self.bind("<Control-s>", lambda _e: self._save_contract_editor())
+        self.bind("<Escape>", lambda _e: self._abort_now())
+
+    def _out_dir(self) -> str:
+        return self.out_dir_var.get().strip() or os.path.abspath(ab.DEFAULT_OUTPUT_DIR)
+
+    def _choose_output_dir(self) -> None:
+        chosen = filedialog.askdirectory(initialdir=self._out_dir(), title="Select Output Directory")
+        if chosen:
+            self.out_dir_var.set(os.path.abspath(chosen))
+            self._reload_workspace()
+
+    def _open_output_dir(self) -> None:
+        d = self._out_dir()
+        os.makedirs(d, exist_ok=True)
+        os.startfile(d)
 
     def _load_ui_state(self) -> None:
         if not os.path.exists(UI_STATE_FILE):
@@ -340,9 +292,11 @@ class AutoBuildGUI(tk.Tk):
                 self.max_tasks_var.set(int(st["max_tasks"]))
             if st.get("max_tokens"):
                 self.max_tokens_var.set(int(st["max_tokens"]))
+            if st.get("output_dir"):
+                self.out_dir_var.set(st["output_dir"])
             self.show_thoughts_var.set(bool(st.get("show_thoughts", True)))
             self.clear_thoughts_var.set(bool(st.get("clear_thoughts", True)))
-            self.auto_switch_thoughts_var.set(bool(st.get("auto_switch_thoughts", False)))
+            self.halt_on_fail_var.set(bool(st.get("halt_on_fail", True)))
         except Exception:
             pass
 
@@ -356,15 +310,28 @@ class AutoBuildGUI(tk.Tk):
                         "effort": self.effort_var.get(),
                         "max_tasks": int(self.max_tasks_var.get()),
                         "max_tokens": int(self.max_tokens_var.get()),
+                        "output_dir": self._out_dir(),
                         "show_thoughts": self.show_thoughts_var.get(),
                         "clear_thoughts": self.clear_thoughts_var.get(),
-                        "auto_switch_thoughts": self.auto_switch_thoughts_var.get(),
+                        "halt_on_fail": self.halt_on_fail_var.get(),
                     },
                     f,
                     indent=2,
                 )
         except Exception:
             pass
+
+    def _reload_workspace(self) -> None:
+        out = self._out_dir()
+        goal, tasks = ab.load_plan(out)
+        self.current_goal = goal
+        self.tasks = tasks
+        if goal and not self.prompt_text.get("1.0", "end").strip():
+            self.prompt_text.delete("1.0", "end")
+            self.prompt_text.insert("1.0", goal)
+        self._refresh_tree()
+        self._load_contract_editor()
+        self._append_log(f"Workspace loaded: {out} ({len(tasks)} tasks)")
 
     def _load_spec(self) -> None:
         path = filedialog.askopenfilename(filetypes=[("Text / Markdown", "*.md *.txt"), ("All files", "*.*")])
@@ -374,86 +341,90 @@ class AutoBuildGUI(tk.Tk):
             self.prompt_text.delete("1.0", "end")
             self.prompt_text.insert("1.0", f.read())
 
-    def _load_contract_into_editor(self) -> None:
+    def _load_contract_editor(self) -> None:
+        paths = ab.project_paths(self._out_dir())
         self.contract_text.delete("1.0", "end")
-        if os.path.exists(ab.CONTRACT_FILE):
-            with open(ab.CONTRACT_FILE, "r", encoding="utf-8", errors="replace") as f:
+        if os.path.exists(paths["contract"]):
+            with open(paths["contract"], "r", encoding="utf-8", errors="replace") as f:
                 self.contract_text.insert("1.0", f.read())
 
-    def _save_contract_from_editor(self) -> None:
+    def _save_contract_editor(self) -> None:
         content = self.contract_text.get("1.0", "end").strip()
         if not content:
-            messagebox.showwarning("Empty contract", "Contract text is empty.")
             return
-        with open(ab.CONTRACT_FILE, "w", encoding="utf-8") as f:
-            f.write(content + "\n")
-        self._append_log(f"Saved {ab.CONTRACT_FILE} ({len(content)} chars).")
+        ab.save_contract(self.current_goal or content[:200], content, output_dir=self._out_dir())
+        self._append_log(f"Saved {ab.CONTRACT_FILENAME} in {self._out_dir()}")
 
-    def _open_project_folder(self) -> None:
-        os.startfile(os.getcwd())
-
-    def _load_existing_plan_if_present(self) -> None:
-        if not os.path.exists(ab.PLAN_FILE):
+    def _export_log(self) -> None:
+        dest = filedialog.asksaveasfilename(defaultextension=".log", filetypes=[("Log", "*.log *.txt")])
+        if not dest:
             return
-        try:
-            with open(ab.PLAN_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            self.current_goal = data.get("goal", "")
-            self.tasks = data.get("tasks", [])
-            if self.current_goal and not self.prompt_text.get("1.0", "end").strip():
-                self.prompt_text.insert("1.0", self.current_goal)
-            self._refresh_tree()
-            self._append_log(f"Loaded {len(self.tasks)} tasks from {ab.PLAN_FILE}.")
-        except Exception as e:
-            self._append_log(f"Could not load {ab.PLAN_FILE}: {e}")
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(self.log_text.get("1.0", "end"))
 
     def _refresh_tree(self) -> None:
-        query = self.filter_var.get().strip().lower()
+        q = self.filter_var.get().strip().lower()
         for row in self.tree.get_children():
             self.tree.delete(row)
         done = 0
         for t in self.tasks:
-            status = t.get("status", "pending")
-            if status == "done":
+            st = t.get("status", "pending")
+            if st == "done":
                 done += 1
             path = t.get("path", "")
             ctx = ", ".join(t.get("context_files", []))
-            prompt = t.get("prompt", "")
-            if query and query not in path.lower() and query not in status.lower() and query not in prompt.lower():
+            if q and q not in path.lower() and q not in st.lower() and q not in ctx.lower():
                 continue
-            tag = status if status in ("done", "failed", "skipped") else "pending"
-            self.tree.insert("", "end", values=(status, path, ctx, prompt), tags=(tag,))
+            tag = st if st in ("done", "failed") else "pending"
+            self.tree.insert("", "end", values=(st, path, ctx), tags=(tag,))
         total = len(self.tasks)
         self.progress["value"] = (done / total * 100) if total else 0
         self.queue_summary_var.set(f"{done} / {total} done")
 
-    def _selected_task_index(self) -> int | None:
+        children = self.tree.get_children()
+        if children and not self.tree.selection():
+            self.tree.selection_set(children[0])
+            self._on_task_select()
+
+    def _selected_idx(self) -> int | None:
         sel = self.tree.selection()
         if not sel:
             return None
         vals = self.tree.item(sel[0], "values")
         if not vals:
             return None
-        target_path = vals[1]
-        for idx, t in enumerate(self.tasks):
-            if t.get("path") == target_path:
-                return idx
+        target = vals[1]
+        for i, t in enumerate(self.tasks):
+            if t.get("path") == target:
+                return i
         return None
 
-    def _reset_selected_task(self) -> None:
-        idx = self._selected_task_index()
+    def _on_task_select(self, _e=None) -> None:
+        idx = self._selected_idx()
+        if idx is None:
+            return
+        t = self.tasks[idx]
+        self.inspector_prompt.delete("1.0", "end")
+        self.inspector_prompt.insert("1.0", t.get("prompt", ""))
+        self.inspector_ctx_var.set(", ".join(t.get("context_files", [])))
+
+    def _save_task_edit(self) -> None:
+        idx = self._selected_idx()
+        if idx is None:
+            return
+        self.tasks[idx]["prompt"] = self.inspector_prompt.get("1.0", "end").strip()
+        ctx = [c.strip() for c in self.inspector_ctx_var.get().split(",") if c.strip()]
+        self.tasks[idx]["context_files"] = ctx
+        ab.save_plan(self.current_goal, self.tasks, output_dir=self._out_dir())
+        self._refresh_tree()
+        self._append_log(f"Updated task {self.tasks[idx]['path']}")
+
+    def _reset_selected(self) -> None:
+        idx = self._selected_idx()
         if idx is None:
             return
         self.tasks[idx]["status"] = "pending"
-        ab.save_plan(self.current_goal, self.tasks)
-        self._refresh_tree()
-
-    def _skip_selected_task(self) -> None:
-        idx = self._selected_task_index()
-        if idx is None:
-            return
-        self.tasks[idx]["status"] = "skipped"
-        ab.save_plan(self.current_goal, self.tasks)
+        ab.save_plan(self.current_goal, self.tasks, output_dir=self._out_dir())
         self._refresh_tree()
 
     def _retry_failed(self) -> None:
@@ -463,20 +434,19 @@ class AutoBuildGUI(tk.Tk):
                 t["status"] = "pending"
                 changed += 1
         if changed:
-            ab.save_plan(self.current_goal, self.tasks)
+            ab.save_plan(self.current_goal, self.tasks, output_dir=self._out_dir())
             self._refresh_tree()
             self._append_log(f"Reset {changed} failed task(s) to pending.")
 
     def _move_selected(self, delta: int) -> None:
-        idx = self._selected_task_index()
+        idx = self._selected_idx()
         if idx is None:
             return
-        new_idx = idx + delta
-        if not (0 <= new_idx < len(self.tasks)):
-            return
-        self.tasks[idx], self.tasks[new_idx] = self.tasks[new_idx], self.tasks[idx]
-        ab.save_plan(self.current_goal, self.tasks)
-        self._refresh_tree()
+        ni = idx + delta
+        if 0 <= ni < len(self.tasks):
+            self.tasks[idx], self.tasks[ni] = self.tasks[ni], self.tasks[idx]
+            ab.save_plan(self.current_goal, self.tasks, output_dir=self._out_dir())
+            self._refresh_tree()
 
     def _append_log(self, msg: str) -> None:
         self.log_text.configure(state="normal")
@@ -497,53 +467,46 @@ class AutoBuildGUI(tk.Tk):
         self.thought_text.see("end")
         self.thought_text.configure(state="disabled")
 
-    def _get_config(self) -> tuple[str, str, str, int, int]:
-        url = self.url_var.get().strip() or ab.API_URL
-        model = self.model_var.get().strip() or ab.MODEL
-        effort = self.effort_var.get() or "default"
-        max_tasks = int(self.max_tasks_var.get())
-        max_tokens = int(self.max_tokens_var.get())
+    def _cfg(self) -> tuple[str, str, str, int, int, str]:
         self._save_ui_state()
-        return url, model, effort, max_tasks, max_tokens
+        return (
+            self.url_var.get().strip() or ab.API_URL,
+            self.model_var.get().strip() or ab.MODEL,
+            self.effort_var.get() or "default",
+            int(self.max_tasks_var.get()),
+            int(self.max_tokens_var.get()),
+            self._out_dir(),
+        )
 
     def _set_busy(self, busy: bool) -> None:
-        self.contract_btn.configure(state="disabled" if busy else "normal")
-        self.plan_btn.configure(state="disabled" if busy else "normal")
-        self.run_btn.configure(state="disabled" if busy else "normal")
+        state = "disabled" if busy else "normal"
+        self.contract_btn.configure(state=state)
+        self.plan_btn.configure(state=state)
+        self.run_btn.configure(state=state)
+        self.force_btn.configure(state=state)
         self.stop_btn.configure(state="normal" if busy else "disabled")
 
-    def _request_stop(self) -> None:
-        self.stop_event.set()
-        self.status_var.set("Stopping after current file...")
+    def _abort_now(self) -> None:
+        self.abort_ctrl.abort()
+        self.status_var.set("Aborting active request...")
+        self._append_log("Abort signal sent — closing active stream.")
 
     def _start_contract(self) -> None:
         goal = self.prompt_text.get("1.0", "end").strip() or self.current_goal
         if not goal:
             messagebox.showwarning("Missing prompt", "Enter a project goal first.")
             return
-        api_url, model, effort, max_tasks, max_tokens = self._get_config()
+        api_url, model, effort, max_tasks, max_tokens, out_dir = self._cfg()
         self.current_goal = goal
-        self.stop_event.clear()
+        self.abort_ctrl.reset()
         self._set_busy(True)
-        if self.auto_switch_thoughts_var.get():
-            self.notebook.select(1)
-        self.status_var.set(f"Generating BUILD_CONTRACT.md (max_tokens={max_tokens})...")
         if self.clear_thoughts_var.get():
             self.events.put(("clear_thoughts", None))
-        if self.show_thoughts_var.get():
-            self.events.put(("thought", "--- Contract thoughts ---\n"))
-        self.worker = threading.Thread(
-            target=self._contract_worker,
-            args=(goal, max_tasks, max_tokens, api_url, model, effort),
-            daemon=True,
-        )
+        self.worker = threading.Thread(target=self._contract_worker, args=(goal, max_tasks, max_tokens, api_url, model, effort, out_dir), daemon=True)
         self.worker.start()
 
-    def _contract_worker(self, goal: str, max_tasks: int, max_tokens: int, api_url: str, model: str, effort: str) -> None:
+    def _contract_worker(self, goal, max_tasks, max_tokens, api_url, model, effort, out_dir) -> None:
         try:
-            def on_thought(text: str) -> None:
-                self.events.put(("thought", text))
-
             ab.ensure_contract(
                 goal,
                 max_tasks=max_tasks,
@@ -551,14 +514,18 @@ class AutoBuildGUI(tk.Tk):
                 model=model,
                 max_tokens=max_tokens,
                 reasoning_effort=effort,
-                on_thought=on_thought,
+                on_thought=lambda t: self.events.put(("thought", t)),
+                abort_ctrl=self.abort_ctrl,
                 force=True,
+                output_dir=out_dir,
             )
             self.events.put(("contract_reload", None))
-            self.events.put(("log", f"Generated dynamic {ab.CONTRACT_FILE}."))
             self.events.put(("status", "Contract ready"))
+        except ab.GenerationAborted:
+            self.events.put(("log", "Contract generation aborted."))
+            self.events.put(("status", "Aborted"))
         except Exception as e:
-            self.events.put(("error", f"Contract generation failed: {e}"))
+            self.events.put(("error", f"Contract error: {e}"))
         finally:
             self.events.put(("done", None))
 
@@ -567,87 +534,77 @@ class AutoBuildGUI(tk.Tk):
         if not goal:
             messagebox.showwarning("Missing prompt", "Enter a project goal first.")
             return
-        api_url, model, effort, max_tasks, max_tokens = self._get_config()
+        api_url, model, effort, max_tasks, max_tokens, out_dir = self._cfg()
         self.current_goal = goal
-        self.stop_event.clear()
+        self.abort_ctrl.reset()
         self._set_busy(True)
-        if self.auto_switch_thoughts_var.get():
-            self.notebook.select(1)
-        self.status_var.set(f"Generating contract & planning tasks (max_tokens={max_tokens})...")
         if self.clear_thoughts_var.get():
             self.events.put(("clear_thoughts", None))
-        if self.show_thoughts_var.get():
-            self.events.put(("thought", "--- Planner thoughts ---\n"))
-        self.worker = threading.Thread(
-            target=self._plan_worker,
-            args=(goal, max_tasks, max_tokens, api_url, model, effort),
-            daemon=True,
-        )
+        self.worker = threading.Thread(target=self._plan_worker, args=(goal, max_tasks, max_tokens, api_url, model, effort, out_dir), daemon=True)
         self.worker.start()
 
-    def _plan_worker(self, goal: str, max_tasks: int, max_tokens: int, api_url: str, model: str, effort: str) -> None:
+    def _plan_worker(self, goal, max_tasks, max_tokens, api_url, model, effort, out_dir) -> None:
         try:
-            def on_thought(text: str) -> None:
-                self.events.put(("thought", text))
-
-            tasks = ab.plan_tasks(
+            tasks = ab.plan_tasks_synced(
                 goal,
                 max_tasks=max_tasks,
                 api_url=api_url,
                 model=model,
                 max_tokens=max_tokens,
                 reasoning_effort=effort,
-                on_thought=on_thought,
+                on_thought=lambda t: self.events.put(("thought", t)),
                 stream=True,
+                abort_ctrl=self.abort_ctrl,
+                output_dir=out_dir,
             )
-            ab.save_plan(goal, tasks)
+            ab.save_plan(goal, tasks, output_dir=out_dir)
             self.events.put(("contract_reload", None))
             self.events.put(("plan_done", tasks))
+            self.events.put(("status", f"Planned {len(tasks)} coherent tasks"))
+        except ab.GenerationAborted:
+            self.events.put(("log", "Planning aborted."))
+            self.events.put(("status", "Aborted"))
         except Exception as e:
-            self.events.put(("error", f"Planning failed: {e}"))
+            self.events.put(("error", f"Planning error: {e}"))
         finally:
             self.events.put(("done", None))
 
-    def _start_build(self) -> None:
+    def _start_build(self, force_continue: bool = False) -> None:
         goal = self.prompt_text.get("1.0", "end").strip() or self.current_goal
         if not goal:
-            messagebox.showwarning("Missing prompt", "Enter a project goal or plan tasks first.")
+            messagebox.showwarning("Missing prompt", "Enter a project goal or load a plan first.")
             return
-        api_url, model, effort, max_tasks, max_tokens = self._get_config()
+        api_url, model, effort, max_tasks, max_tokens, out_dir = self._cfg()
         self.current_goal = goal
-        self.stop_event.clear()
+        self.abort_ctrl.reset()
         self._set_busy(True)
-        if self.auto_switch_thoughts_var.get():
-            self.notebook.select(1)
+        halt = False if force_continue else self.halt_on_fail_var.get()
         self.worker = threading.Thread(
             target=self._build_worker,
-            args=(goal, max_tasks, max_tokens, api_url, model, effort),
+            args=(goal, max_tasks, max_tokens, api_url, model, effort, out_dir, halt),
             daemon=True,
         )
         self.worker.start()
 
-    def _build_worker(self, goal: str, max_tasks: int, max_tokens: int, api_url: str, model: str, effort: str) -> None:
+    def _build_worker(self, goal, max_tasks, max_tokens, api_url, model, effort, out_dir, halt_on_fail) -> None:
+        paths = ab.project_paths(out_dir)
+        os.makedirs(paths["root"], exist_ok=True)
         try:
-            def on_thought(text: str) -> None:
-                self.events.put(("thought", text))
-
             if not self.tasks:
-                self.events.put(("status", f"Generating contract & planning tasks (max_tokens={max_tokens})..."))
-                if self.clear_thoughts_var.get():
-                    self.events.put(("clear_thoughts", None))
-                if self.show_thoughts_var.get():
-                    self.events.put(("thought", "--- Planner thoughts ---\n"))
-                self.tasks = ab.plan_tasks(
+                self.events.put(("status", "Planning coherent task queue..."))
+                self.tasks = ab.plan_tasks_synced(
                     goal,
                     max_tasks=max_tasks,
                     api_url=api_url,
                     model=model,
                     max_tokens=max_tokens,
                     reasoning_effort=effort,
-                    on_thought=on_thought,
+                    on_thought=lambda t: self.events.put(("thought", t)),
                     stream=True,
+                    abort_ctrl=self.abort_ctrl,
+                    output_dir=out_dir,
                 )
-                ab.save_plan(goal, self.tasks)
+                ab.save_plan(goal, self.tasks, output_dir=out_dir)
                 self.events.put(("contract_reload", None))
                 self.events.put(("plan_done", self.tasks))
 
@@ -658,79 +615,106 @@ class AutoBuildGUI(tk.Tk):
                 model=model,
                 max_tokens=max_tokens,
                 reasoning_effort=effort,
-                on_thought=on_thought,
+                on_thought=lambda t: self.events.put(("thought", t)),
+                abort_ctrl=self.abort_ctrl,
                 force=False,
+                output_dir=out_dir,
             )
 
             system_prompt = (
-                "You are an expert developer. Follow the contract strictly. Output ONLY the "
-                "complete file content inside a single fenced code block. No commentary before "
-                "or after. Keep comments concise."
+                "You are an expert systems developer. Follow BUILD_CONTRACT strictly. "
+                "Output ONLY the complete file inside a single fenced code block. "
+                "Keep every type, struct field, and function signature compatible with context files."
             )
             total = len(self.tasks)
             for idx, task in enumerate(self.tasks, 1):
-                if self.stop_event.is_set():
-                    self.events.put(("log", "Stopped by user before next file."))
-                    break
+                if self.abort_ctrl.is_aborted:
+                    self.events.put(("log", "Build aborted by user."))
+                    self.events.put(("status", "Aborted"))
+                    return
 
-                out_path = task["path"]
-                status = task.get("status", "pending")
-                if status == "skipped":
-                    self.events.put(("log", f"[{idx}/{total}] SKIPPED {out_path}"))
-                    continue
+                rel_path = task["path"]
+                full_path = os.path.join(paths["root"], rel_path)
                 if (
-                    status == "done"
-                    and os.path.exists(out_path)
-                    and os.path.getsize(out_path) >= ab.MIN_OUTPUT_CHARS
+                    task.get("status") == "done"
+                    and os.path.exists(full_path)
+                    and os.path.getsize(full_path) >= ab.MIN_OUTPUT_CHARS
                 ):
-                    self.events.put(("log", f"[{idx}/{total}] SKIP {out_path}"))
+                    ab.update_symbols_manifest(out_dir, rel_path)
+                    self.events.put(("log", f"[{idx}/{total}] SKIP {rel_path}"))
                     continue
 
                 if self.clear_thoughts_var.get():
                     self.events.put(("clear_thoughts", None))
-                if self.show_thoughts_var.get():
-                    self.events.put(("thought", f"\n--- [{idx}/{total}] {out_path} ---\n"))
+                self.events.put(("thought", f"\n--- [{idx}/{total}] {rel_path} ---\n"))
+                self.events.put(("status", f"[{idx}/{total}] Building {rel_path} (tokens={max_tokens})..."))
+                self.events.put(("log", f"[{idx}/{total}] BUILD {rel_path}"))
+                os.makedirs(os.path.dirname(full_path) or paths["root"], exist_ok=True)
 
-                self.events.put(("status", f"[{idx}/{total}] Building {out_path} (max_tokens={max_tokens})..."))
-                self.events.put(("log", f"[{idx}/{total}] BUILD {out_path} (max_tokens={max_tokens})"))
-                os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+                ctx_blob = ab.build_context_blob(task.get("context_files", []), contract_text, output_dir=out_dir)
+                user_prompt = f"Project goal: {goal[:1500]}\nTarget file: {rel_path}\nTask: {task['prompt']}\n{ctx_blob}"
 
-                ctx_blob = ab.build_context_blob(task.get("context_files", []), contract_text)
-                user_prompt = f"Project goal: {goal}\nTask: {task['prompt']}\n{ctx_blob}"
+                def on_chunk(chars, elapsed, i=idx, p=rel_path, tok=max_tokens):
+                    self.events.put(("telemetry", (chars, elapsed, tok)))
+                    self.events.put(("status", f"[{i}/{total}] {p} - {chars} chars ({elapsed:.1f}s)"))
 
-                def on_chunk(chars: int, elapsed: float, i=idx, p=out_path) -> None:
-                    self.events.put(("telemetry", (chars, elapsed)))
-                    self.events.put(("stream_status", f"[{i}/{total}] {p} - {chars} chars ({elapsed:.1f}s)"))
+                def on_retry(att, total_att, old_t, new_t, i=idx, p=rel_path):
+                    self.events.put(("telemetry", (0, 0.0, new_t)))
+                    self.events.put(("log", f"[{i}/{total}] {p} length-retry {att}/{total_att}: {old_t} -> {new_t} tokens"))
 
                 try:
-                    raw = ab.stream_file_generation(
+                    code, used_tokens = ab.generate_file_with_length_escalation(
                         system_prompt,
                         user_prompt,
-                        max_tokens=max_tokens,
+                        base_max_tokens=max_tokens,
                         api_url=api_url,
                         model=model,
                         reasoning_effort=effort,
                         on_chunk=on_chunk,
-                        on_thought=on_thought,
+                        on_thought=lambda t: self.events.put(("thought", t)),
+                        on_retry=on_retry,
+                        abort_ctrl=self.abort_ctrl,
+                        output_dir=out_dir,
                     )
-                    code = ab.extract_code(raw)
-                    if len(code.strip()) < ab.MIN_OUTPUT_CHARS:
-                        raise ValueError("Empty/collapsed code output")
-                    with open(out_path, "w", encoding="utf-8") as f:
+                    with open(full_path, "w", encoding="utf-8") as f:
                         f.write(code)
+                    ab.update_symbols_manifest(out_dir, rel_path)
                     task["status"] = "done"
-                    ab.save_plan(goal, self.tasks)
+                    ab.save_plan(goal, self.tasks, output_dir=out_dir)
                     self.events.put(("plan_done", self.tasks))
-                    self.events.put(("log", f"[{idx}/{total}] DONE {out_path} ({len(code)} bytes)"))
+                    self.events.put(("log", f"[{idx}/{total}] DONE {rel_path} ({len(code)}B, tokens={used_tokens})"))
+                except ab.GenerationAborted:
+                    ab.save_plan(goal, self.tasks, output_dir=out_dir)
+                    self.events.put(("log", f"Aborted during {rel_path}."))
+                    self.events.put(("status", "Aborted"))
+                    return
                 except Exception as file_err:
                     task["status"] = "failed"
-                    ab.save_plan(goal, self.tasks)
+                    ab.save_plan(goal, self.tasks, output_dir=out_dir)
                     self.events.put(("plan_done", self.tasks))
-                    self.events.put(("log", f"[{idx}/{total}] FAIL {out_path}: {file_err}"))
+                    self.events.put(("log", f"[{idx}/{total}] FAIL {rel_path}: {file_err}"))
+                    if halt_on_fail:
+                        self.events.put(("error", f"Halted at {rel_path} to keep queue coherent."))
+                        return
+
+            self.events.put(("status", "Queue complete"))
+        except ab.GenerationAborted:
+            self.events.put(("log", "Build aborted."))
+            self.events.put(("status", "Aborted"))
         except Exception as e:
             self.events.put(("error", f"Build error: {e}"))
         finally:
             self.events.put(("done", None))
+
+    def _start_syntax_check(self) -> None:
+        out_dir = self._out_dir()
+        self.status_var.set("Running syntax check...")
+        threading.Thread(target=self._syntax_worker, args=(out_dir,), daemon=True).start()
+
+    def _syntax_worker(self, out_dir: str) -> None:
+        ok, output = ab.run_compile_check(out_dir)
+        self.events.put(("log", f"[SYNTAX {'OK' if ok else 'FAIL'}]\n{output}"))
+        self.events.put(("status", "Syntax OK" if ok else "Syntax errors found"))
 
     def _poll_events(self) -> None:
         while not self.events.empty():
@@ -739,32 +723,28 @@ class AutoBuildGUI(tk.Tk):
                 self.tasks = payload
                 self._refresh_tree()
             elif kind == "contract_reload":
-                self._load_contract_into_editor()
+                self._load_contract_editor()
             elif kind == "log":
                 self._append_log(payload)
-                ab.log(payload)
             elif kind == "clear_thoughts":
                 self._clear_thoughts()
             elif kind == "thought":
                 self._append_thought(payload)
             elif kind == "telemetry":
-                chars, elapsed = payload
-                self.telemetry_var.set(f"{chars:,} chars | {elapsed:.1f}s")
-            elif kind == "status" or kind == "stream_status":
+                chars, elapsed, tok = payload
+                self.telemetry_badge.configure(text=f"{chars:,} chars | {elapsed:.1f}s | tok: {tok}")
+            elif kind == "status":
                 self.status_var.set(payload)
             elif kind == "error":
                 self._append_log(payload)
-                ab.log(payload)
-                self.status_var.set("Error - check log")
+                self.status_var.set(payload)
             elif kind == "done":
                 self._set_busy(False)
-                if not self.stop_event.is_set() and self.status_var.get().startswith("["):
-                    self.status_var.set("Queue complete")
-        self.after(100, self._poll_events)
+        self.after(90, self._poll_events)
 
     def _on_close(self) -> None:
         self._save_ui_state()
-        self.stop_event.set()
+        self.abort_ctrl.abort()
         self.destroy()
 
 
