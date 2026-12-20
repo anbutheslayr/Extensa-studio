@@ -165,6 +165,73 @@ def find_listening_pids(port: int) -> list[int]:
     return sorted(pids)
 
 
+def find_wrapper_pids_windows(child_pids: list[int], script: str = "") -> list[int]:
+    """Finds enclosing cmd.exe (:loop) wrapper PIDs on Windows so taskkill /T stops the respawn loop too."""
+    if not IS_WINDOWS:
+        return []
+    targets: set[int] = set()
+    script_name = os.path.basename(script).lower() if script else "start.bat"
+    try:
+        import psutil  # type: ignore
+        for pid in child_pids:
+            try:
+                p = psutil.Process(pid)
+                for anc in p.parents():
+                    name = (anc.name() or "").lower()
+                    cmd = " ".join(anc.cmdline() or []).lower()
+                    if "cmd.exe" in name and (script_name in cmd or "start.bat" in cmd or "extensa" in cmd):
+                        targets.add(anc.pid)
+            except Exception:
+                pass
+        if targets:
+            return sorted(targets)
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name='cmd.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json"],
+            capture_output=True, text=True, timeout=6,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            rows = json.loads(r.stdout)
+            if isinstance(rows, dict):
+                rows = [rows]
+            for row in rows or []:
+                cmd = str(row.get("CommandLine") or "").lower()
+                pid = row.get("ProcessId")
+                if pid and int(pid) != os.getpid() and (script_name in cmd or "start.bat" in cmd):
+                    targets.add(int(pid))
+    except Exception:
+        pass
+    return sorted(targets)
+
+
+def stop_server_processes(port: int, script: str = "", kill_image: str = "", log_fn: Callable[[str], None] | None = None) -> list[int]:
+    """Stops the listening server AND its enclosing start.bat cmd.exe loop so it cannot respawn."""
+    pids = find_listening_pids(port)
+    wrappers = find_wrapper_pids_windows(pids, script)
+    killed: list[int] = []
+    # Kill enclosing cmd.exe loop wrappers FIRST so they don't restart the child 5s later
+    for wpid in wrappers:
+        if kill_process_tree(wpid):
+            killed.append(wpid)
+            if log_fn:
+                log_fn(f"  stopped wrapper PID {wpid} (process tree)")
+    for pid in pids:
+        if pid in killed:
+            continue
+        if kill_process_tree(pid):
+            killed.append(pid)
+            if log_fn:
+                log_fn(f"  stopped PID {pid} (process tree)")
+        elif log_fn:
+            log_fn(f"  WARNING: could not stop PID {pid}")
+    if kill_image and IS_WINDOWS:
+        subprocess.run(["taskkill", "/F", "/IM", kill_image], capture_output=True, text=True)
+    return killed
+
+
 def kill_process_tree(pid: int) -> bool:
     if pid == os.getpid():
         return False
@@ -318,15 +385,7 @@ class ServerController:
                 self.log("  " + msg)
                 return RestartResult(True, msg, [])
 
-            killed: list[int] = []
-            for pid in pids:
-                if kill_process_tree(pid):
-                    killed.append(pid)
-                    self.log(f"  stopped PID {pid} (process tree)")
-                else:
-                    self.log(f"  WARNING: could not stop PID {pid}")
-            if self.cfg.kill_image and IS_WINDOWS:
-                subprocess.run(["taskkill", "/F", "/IM", self.cfg.kill_image], capture_output=True, text=True)
+            killed = stop_server_processes(port, script=script, kill_image=self.cfg.kill_image, log_fn=self.log)
 
             # wait for the port to be released so the new instance does not hit "address in use"
             deadline = time.time() + self.cfg.port_free_timeout

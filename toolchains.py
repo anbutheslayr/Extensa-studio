@@ -300,7 +300,7 @@ def default_steps(root: str, name: str) -> list[list[str]]:
             steps.append([npm, "test", "--silent"])
         return steps
     if name == "rust":
-        return [["cargo", "check", "--all-targets", "--color", "never"]] if which("cargo") else []
+        return [["cargo", "check", "--all-targets", "--color", "never"], ["cargo", "test", "--color", "never"]] if which("cargo") else []
     if name == "go":
         return [["go", "build", "./..."], ["go", "vet", "./..."], ["go", "test", "./..."]] if which("go") else []
     if name == "maven":
@@ -498,8 +498,10 @@ RE_GNU = re.compile(rf"^\s*{_PATH}:(?P<line>\d+)(?::(?P<col>\d+))?:\s*(?:{_SEV}\
 RE_MSVC = re.compile(rf"^\s*{_PATH}\((?P<line>\d+)(?:,\s*(?P<col>\d+))?\)\s*:\s*{_SEV}\s*(?P<code>[A-Z]{{1,4}}\d+)?\s*:?\s*(?P<msg>.*)$", re.I)
 RE_RUST_HDR = re.compile(r"^(?P<sev>error|warning)(?:\[(?P<code>[A-Z]\d+)\])?:\s*(?P<msg>.+)$")
 RE_RUST_LOC = re.compile(rf"^\s*-->\s*{_PATH}:(?P<line>\d+):(?P<col>\d+)")
-RE_PY_FRAME = re.compile(r'^\s*File "(?P<file>[^"]+)", line (?P<line>\d+)')
+RE_PY_FRAME = re.compile(r'^\s*(?:\*\*\*\s+)?File "(?P<file>[^"]+)", line (?P<line>\d+)')
 RE_PYTEST_FAIL = re.compile(r"^(?:FAILED|ERROR)\s+(?P<file>[^\s:]+\.py)(?:::\S+)?(?:\s+-\s+(?P<msg>.*))?$")
+RE_NODE_SYNTAX = re.compile(r"^(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:[cm]?[jt]sx?)):(?P<line>\d+)\s*$")
+RE_JS_STACK = re.compile(r"\bat\s+(?:\S+\s+\()?(?P<file>(?:[A-Za-z]:)?[^():\s]+\.(?:[cm]?[jt]sx?)):(?P<line>\d+):(?P<col>\d+)")
 RE_ESLINT_FILE = re.compile(r"^(?P<file>(?:[A-Za-z]:)?[^\s].*\.(?:[cm]?[jt]sx?|vue|svelte))\s*$")
 RE_ESLINT_ROW = re.compile(r"^\s+(?P<line>\d+):(?P<col>\d+)\s+(?P<sev>error|warning)\s+(?P<msg>.+?)(?:\s{2,}\S+)?$")
 RE_MAVEN = re.compile(r"^\[(?P<sev>ERROR|WARNING)\]\s+(?P<file>(?:[A-Za-z]:)?[^\s:\[\]]+\.(?:java|kt)):\[(?P<line>\d+)(?:,(?P<col>\d+))?\]\s*(?P<msg>.*)$")
@@ -647,6 +649,26 @@ def parse_diagnostics(output: str, root: str) -> list[Diagnostic]:
             add(m.group("file"), int(m.group("line")), int(m.group("col") or 0), "error" if m.group("sev") == "e" else "warning", m.group("msg"), i)
             continue
 
+        # ---- Node --check / JS stack trace ----------------------------------------
+        m = RE_NODE_SYNTAX.match(st)
+        if m:
+            rel = _normalize_path(m.group("file"), root, idx)
+            if rel:
+                msg = ""
+                for j in range(i + 1, min(len(lines), i + 6)):
+                    cand = lines[j].strip()
+                    if "Error:" in cand:
+                        msg = cand
+                        break
+                diags.append(Diagnostic(rel, int(m.group("line")), 0, "error", msg or "JavaScript syntax error", ctx(i, 0, 6)))
+                continue
+        m = RE_JS_STACK.search(st)
+        if m:
+            rel = _normalize_path(m.group("file"), root, idx)
+            if rel:
+                diags.append(Diagnostic(rel, int(m.group("line")), int(m.group("col")), "error", st[:200], ctx(i, 2, 4)))
+                continue
+
         # ---- MSVC / tsc / dotnet  path(line,col): error CODE: msg ------------------
         m = RE_MSVC.match(st)
         if m:
@@ -678,17 +700,31 @@ def parse_diagnostics(output: str, root: str) -> list[Diagnostic]:
             add(m.group("file"), int(m.group("line")), int(m.group("col") or 0), sev, msg, i)
             continue
 
-    # linker / ninja failures without file:line: map object names to their sources
-    if not any(d.file for d in diags):
-        link_fail = re.search(r"undefined reference|multiple definition|ld returned|collect2: error|linker command failed", output or "")
+    # linker / ninja failures: map object/source names even when Makefile recipe failed is also present
+    link_fail = re.search(r"undefined reference|multiple definition|ld returned|collect2: error|linker command failed", output or "")
+    if link_fail or not any(d.file for d in diags):
         for i, raw in enumerate(lines):
-            m = RE_OBJ_FALLBACK.search(raw)
-            if m and (link_fail or "error" in raw.lower() or "undefined" in raw):
-                for src in _guess_sources(root, m.group("stem"), idx):
-                    diags.append(Diagnostic(src, 0, 0, "error", (link_fail.group(0) if link_fail else raw.strip())[:200], ctx(i, 1, 4)))
+            if link_fail or "error" in raw.lower() or "undefined" in raw.lower() or "multiple definition" in raw.lower():
+                mapped_line = False
+                for m in RE_OBJ_FALLBACK.finditer(raw):
+                    for src in _guess_sources(root, m.group("stem"), idx):
+                        diags.append(Diagnostic(src, 0, 0, "error", raw.strip()[:200], ctx(i, 1, 4)))
+                        mapped_line = True
+                if not mapped_line and link_fail:
+                    for m in re.finditer(r"\b(?P<fn>[\w.-]+\.(?:c|cpp|cc|cxx))\b", raw):
+                        rel = _normalize_path(m.group("fn"), root, idx)
+                        if rel:
+                            diags.append(Diagnostic(rel, 0, 0, "error", raw.strip()[:200], ctx(i, 1, 4)))
         for m in RE_NINJA_OBJ.finditer(output or ""):
             for src in _guess_sources(root, m.group("obj").split(".")[0], idx):
                 diags.append(Diagnostic(src, 0, 0, "error", "compile step failed", (output or "")[-1500:]))
+
+    # Cargo.toml / go.mod manifest errors without file:line
+    if not any(d.file for d in diags):
+        for mf in ("Cargo.toml", "go.mod", "package.json", "pyproject.toml", "pom.xml"):
+            if mf in (output or "") and os.path.isfile(os.path.join(root, mf)):
+                diags.append(Diagnostic(mf, 0, 0, "error", (output or "").strip()[-400:], (output or "")[-1200:]))
+                break
 
     # de-duplicate
     seen, out = set(), []
@@ -751,6 +787,9 @@ REPAIR_HINTS: tuple[tuple[str, str], ...] = (
     (r"A subdirectory or file -p already exists|mkdir -p|rm -rf|cp -r",
      "Makefile runs under cmd.exe with mingw32-make. Never use POSIX 'mkdir -p'/'rm -rf'; use $(call MKDIR_P,dir)/"
      "$(call RM_RF,dir) helpers that branch on Windows_NT + SHELL."),
+    (r"multiple definition of",
+     "Duplicate symbol across two .c/.cpp files! Check BUILD_CONTRACT.md to see which module owns the symbol, "
+     "keep the single definition there, and remove the duplicate definition from the other .c/.cpp file."),
     (r"undefined reference to",
      "Linker error: a declared function is not defined, or a source file is missing from the Makefile/CMake source list."),
     (r"implicit declaration of function",

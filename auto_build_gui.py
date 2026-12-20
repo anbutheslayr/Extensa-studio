@@ -170,9 +170,9 @@ class AutoBuildGUI(tk.Tk):
         ttk.Entry(cfg, textvariable=self.build_cmd_var).grid(row=2, column=3, columnspan=5, padx=(4, 10), pady=(8, 0), sticky="ew")
         ttk.Label(cfg, text="Server start:").grid(row=2, column=8, sticky="w", pady=(8, 0))
         self.server_start_var = tk.StringVar()
-        ttk.Entry(cfg, textvariable=self.server_start_var).grid(row=2, column=9, columnspan=2, padx=(4, 6), pady=(8, 0), sticky="ew")
-        self.start_llm_btn = ttk.Button(cfg, text="Start LLM", command=lambda: self._prompt_server_launch_dialog(on_ready=None))
-        self.start_llm_btn.grid(row=2, column=11, pady=(8, 0), sticky="ew")
+        ttk.Entry(cfg, textvariable=self.server_start_var, width=14).grid(row=2, column=9, columnspan=2, padx=(4, 6), pady=(8, 0), sticky="ew")
+        self.start_llm_btn = ttk.Button(cfg, text="Start LLM", width=10, command=lambda: self._prompt_server_launch_dialog(on_ready=None))
+        self.start_llm_btn.grid(row=2, column=11, pady=(8, 0), sticky="e")
         self.toolchain_var = tk.StringVar(value="toolchain: (not detected)")
         ttk.Label(cfg, textvariable=self.toolchain_var, style="Muted.TLabel").grid(row=3, column=0, columnspan=12, sticky="w", pady=(6, 0))
 
@@ -832,6 +832,15 @@ class AutoBuildGUI(tk.Tk):
 
         def wait_worker() -> None:
             try:
+                port = sc.port_from_url(url)
+                host = sc.host_from_url(url)
+                if sc.find_listening_pids(port) or sc.find_wrapper_pids_windows([], script):
+                    self.events.put(("log", f"[server] Stopping existing server on port {port} before relaunch..."))
+                    sc.stop_server_processes(port, script=script, log_fn=lambda m: self.events.put(("log", m)))
+                    deadline = time.time() + 30
+                    while sc.port_is_open(host, port) and time.time() < deadline:
+                        time.sleep(0.5)
+                    time.sleep(2.0)
                 sc.launch_start_script(script)
                 ctrl = sc.ServerController(sc.ServerConfig(api_url=url, start_cmd=script), log=lambda m: self.events.put(("log", m)))
                 ok = ctrl.wait_ready(self.abort_ctrl, timeout=180)

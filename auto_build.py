@@ -1281,12 +1281,20 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
             write_build_errors(root, tc_name, cfg.build_cmd, reason, res.output, diags, attempts_log, tasks, ctx.log)
             return False
 
-        # rank: most errors first; when stuck also try the interface files the failing files depend on
+        # rank: most errors first; deprioritize build manifests when source files have diagnostics
         err_count = {d.file: 0 for d in diags if d.file}
         for d in diags:
             if d.file and d.severity == "error":
                 err_count[d.file] += 1
-        targets = sorted(grouped, key=lambda f: (-err_count.get(f, 0), f))[:MAX_REPAIR_FILES_PER_PASS]
+        src_targets = [f for f in grouped if os.path.basename(f).lower() not in _BUILD_NAMES | _MANIFEST_NAMES]
+        if src_targets and "multiple definition of" in res.output:
+            candidates = src_targets
+        else:
+            candidates = list(grouped)
+        targets = sorted(
+            candidates,
+            key=lambda f: (os.path.basename(f).lower() in _BUILD_NAMES | _MANIFEST_NAMES, -err_count.get(f, 0), f),
+        )[:MAX_REPAIR_FILES_PER_PASS]
         if stuck >= 1:
             for f in list(targets):
                 for dep in tcs.local_dependencies(root, f):
