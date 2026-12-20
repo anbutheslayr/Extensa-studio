@@ -353,17 +353,193 @@ class ServerController:
             return RestartResult(ok, "server healthy after restart" if ok else "server not healthy after restart", killed)
 
     def _launch(self, script: str) -> None:
-        cwd = self.cfg.start_cwd or (os.path.dirname(script) if os.path.isfile(script) else None) or None
-        if IS_WINDOWS:
-            flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            if os.path.isfile(script) and script.lower().endswith((".bat", ".cmd")):
-                subprocess.Popen(["cmd.exe", "/c", script], cwd=cwd, creationflags=flags, close_fds=True)
-            else:
-                subprocess.Popen(script, cwd=cwd, creationflags=flags, shell=True, close_fds=True)
+        launch_start_script(script, cwd=self.cfg.start_cwd or None)
+
+
+# ---------------------------------------------------------------------------- #
+# hardware detection & start.bat tuning
+# ---------------------------------------------------------------------------- #
+def launch_start_script(script: str, cwd: str | None = None) -> None:
+    """Launches start.bat / server command in its own console window."""
+    work_dir = cwd or (os.path.dirname(script) if os.path.isfile(script) else None) or None
+    if IS_WINDOWS:
+        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if os.path.isfile(script) and script.lower().endswith((".bat", ".cmd")):
+            subprocess.Popen(["cmd.exe", "/c", script], cwd=work_dir, creationflags=flags, close_fds=True)
         else:
-            if os.path.isfile(script):
-                argv = ["bash", script] if script.endswith(".sh") else [script]
-            else:
-                argv = shlex.split(script)
-            subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+            subprocess.Popen(script, cwd=work_dir, creationflags=flags, shell=True, close_fds=True)
+    else:
+        if os.path.isfile(script):
+            argv = ["bash", script] if script.endswith(".sh") else [script]
+        else:
+            argv = shlex.split(script)
+        subprocess.Popen(argv, cwd=work_dir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def detect_hardware() -> dict:
+    """Detects GPU name, VRAM (MB), system RAM (GB), and CPU count."""
+    gpu_name = "Unknown GPU"
+    vram_mb = 0
+    ram_gb = 0.0
+    cpu_count = os.cpu_count() or 4
+
+    # 1. System RAM
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            class _MEMSTAT(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            ms = _MEMSTAT()
+            ms.dwLength = ctypes.sizeof(_MEMSTAT)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                ram_gb = round(ms.ullTotalPhys / (1024 ** 3), 1)
+        except Exception:
+            pass
+    if ram_gb <= 0:
+        try:
+            import psutil  # type: ignore
+            ram_gb = round(psutil.virtual_memory().total / (1024 ** 3), 1)
+        except Exception:
+            pass
+
+    # 2. NVIDIA GPU via nvidia-smi
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=6,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            line = r.stdout.strip().splitlines()[0]
+            parts = [p.strip() for p in line.split(",")]
+            if parts:
+                gpu_name = parts[0]
+            if len(parts) >= 2 and parts[1].isdigit():
+                vram_mb = int(parts[1])
+    except Exception:
+        pass
+
+    # 3. Fallback WMI/CIM on Windows
+    if vram_mb <= 0 and IS_WINDOWS:
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,AdapterRAM | ConvertTo-Json"],
+                capture_output=True, text=True, timeout=6,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                info = json.loads(r.stdout)
+                if isinstance(info, dict):
+                    gpu_name = info.get("Name") or gpu_name
+                    if info.get("AdapterRAM"):
+                        vram_mb = int(int(info["AdapterRAM"]) / (1024 * 1024))
+        except Exception:
+            pass
+
+    return {
+        "gpu_name": gpu_name,
+        "vram_mb": vram_mb,
+        "vram_gb": round(vram_mb / 1024, 1) if vram_mb else 0.0,
+        "ram_gb": ram_gb,
+        "cpu_count": cpu_count,
+    }
+
+
+def parse_start_bat(path: str) -> dict[str, str]:
+    """Extracts CLI flag values from start.bat."""
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read()
+    except OSError:
+        return {}
+    flat = re.sub(r"\^\s*\r?\n\s*", " ", txt)
+    out: dict[str, str] = {}
+    for flag in ("ctx", "kv-mode", "vram-headroom", "idle-sleep", "port", "host", "dflash", "prefix-cache-dir"):
+        m = re.search(rf"--{re.escape(flag)}\s+(\"[^\"]+\"|\S+)", flat)
+        if m:
+            out[flag] = m.group(1).strip('"')
+    return out
+
+
+def recommend_server_params(hw: dict, current: dict[str, str] | None = None, work_kind: str = "coding") -> dict:
+    """Computes hardware-aware start.bat + builder recommendations."""
+    current = current or {}
+    vram_gb = float(hw.get("vram_gb") or 0.0)
+    ram_gb = float(hw.get("ram_gb") or 0.0)
+
+    if 0 < vram_gb <= 6.5:
+        ctx, kv_mode, headroom, base_tokens = 8192, "int4", 1024, 3072
+        reason = f"Low VRAM ({vram_gb:.1f} GB): --ctx 8192 and --kv-mode int4 keep memory within budget."
+    elif 0 < vram_gb <= 9.0 and (ram_gb <= 0 or ram_gb <= 20.0):
+        ctx, kv_mode, headroom, base_tokens = 16384, "int4", 1280, 4096
+        reason = (
+            f"{vram_gb:.1f} GB VRAM + {ram_gb:.1f} GB RAM: --ctx 16384, --kv-mode int4, and --vram-headroom 1280 "
+            "prevent cudaHostAlloc / replicate_embed OOM on overnight multi-file builds."
+        )
+    elif 0 < vram_gb <= 9.0:
+        ctx, kv_mode, headroom, base_tokens = 24576, "int4", 1024, 5120
+        reason = f"{vram_gb:.1f} GB VRAM + {ram_gb:.1f} GB RAM: --ctx 24576 with --kv-mode int4 balances context and VRAM headroom."
+    elif 0 < vram_gb <= 13.0:
+        ctx, kv_mode, headroom, base_tokens = 32768, "int4", 1024, 5200
+        reason = f"{vram_gb:.1f} GB VRAM: --ctx 32768 with --kv-mode int4 fits comfortably."
+    elif vram_gb > 13.0:
+        kv = "int8" if vram_gb >= 20.0 else "int4"
+        ctx, kv_mode, headroom, base_tokens = 32768, kv, 1024, 6144
+        reason = f"High VRAM ({vram_gb:.1f} GB): --ctx 32768 with --kv-mode {kv} maximizes quality and speed."
+    else:
+        ctx, kv_mode, headroom, base_tokens = 16384, "int4", 1280, 4096
+        reason = "Conservative default (--ctx 16384, --kv-mode int4) when GPU VRAM could not be probed."
+
+    if work_kind == "quick":
+        ctx = min(ctx, 16384)
+
+    return {
+        "ctx": str(ctx),
+        "kv-mode": kv_mode,
+        "vram-headroom": str(headroom),
+        "idle-sleep": current.get("idle-sleep", "300"),
+        "port": current.get("port", "8087"),
+        "base_tokens": base_tokens,
+        "reason": reason,
+    }
+
+
+def update_start_bat(path: str, updates: dict[str, str]) -> str:
+    """Atomically updates CLI flag values in start.bat while preserving structure."""
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        txt = f.read()
+    for flag, val in updates.items():
+        val = str(val).strip()
+        if not val:
+            continue
+        pat = re.compile(rf"(--{re.escape(flag)}\s+)(\"[^\"]+\"|\S+)")
+        if pat.search(txt):
+            txt = pat.sub(rf"\g<1>{val}", txt, count=1)
+        else:
+            # Insert before first blank line after serve command or at end of ^ continuation chain
+            txt = re.sub(
+                r"(--port\s+\S+)",
+                rf"\1 ^\n  --{flag} {val}",
+                txt,
+                count=1,
+            )
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\r\n" if IS_WINDOWS else "\n") as f:
+        f.write(txt)
+        f.flush()
+    os.replace(tmp, path)
+    return txt

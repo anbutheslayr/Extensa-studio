@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import auto_build as ab
+import server_ctl as sc
 import toolchains as tcs
 
 LANGUAGE_CHOICES = ["auto", "c", "c++", "cmake", "python", "typescript", "javascript", "rust", "go", "java", "gradle", "kotlin", "csharp", "shell", "sql"]
@@ -67,6 +68,7 @@ class AutoBuildGUI(tk.Tk):
         self._load_ui_state()
         self._reload_workspace()
         self.after(90, self._poll_events)
+        self.after(450, self._check_server_on_startup)
 
     def _apply_theme(self) -> None:
         self.configure(bg=THEME["bg"])
@@ -168,7 +170,9 @@ class AutoBuildGUI(tk.Tk):
         ttk.Entry(cfg, textvariable=self.build_cmd_var).grid(row=2, column=3, columnspan=5, padx=(4, 10), pady=(8, 0), sticky="ew")
         ttk.Label(cfg, text="Server start:").grid(row=2, column=8, sticky="w", pady=(8, 0))
         self.server_start_var = tk.StringVar()
-        ttk.Entry(cfg, textvariable=self.server_start_var).grid(row=2, column=9, columnspan=3, padx=(4, 0), pady=(8, 0), sticky="ew")
+        ttk.Entry(cfg, textvariable=self.server_start_var).grid(row=2, column=9, columnspan=2, padx=(4, 6), pady=(8, 0), sticky="ew")
+        self.start_llm_btn = ttk.Button(cfg, text="Start LLM", command=lambda: self._prompt_server_launch_dialog(on_ready=None))
+        self.start_llm_btn.grid(row=2, column=11, pady=(8, 0), sticky="ew")
         self.toolchain_var = tk.StringVar(value="toolchain: (not detected)")
         ttk.Label(cfg, textvariable=self.toolchain_var, style="Muted.TLabel").grid(row=3, column=0, columnspan=12, sticky="w", pady=(6, 0))
 
@@ -700,11 +704,159 @@ class AutoBuildGUI(tk.Tk):
     def _goal(self) -> str:
         return self.prompt_text.get("1.0", "end").strip() or self.current_goal
 
+    def _check_server_on_startup(self) -> None:
+        url = self.url_var.get().strip() or ab.API_URL
+        def probe() -> None:
+            ok = sc.check_health(url, timeout=1.5)
+            if not ok:
+                script, _ = sc.discover_start_script(self.server_start_var.get().strip())
+                if script:
+                    self.after(0, lambda: self._prompt_server_launch_dialog(on_ready=None, startup=True))
+        threading.Thread(target=probe, daemon=True).start()
+
+    def _ensure_server_or_prompt(self, proceed_cb) -> None:
+        url = self.url_var.get().strip() or ab.API_URL
+        if sc.check_health(url, timeout=1.5):
+            proceed_cb()
+            return
+        script, _ = sc.discover_start_script(self.server_start_var.get().strip())
+        if not script:
+            proceed_cb()
+            return
+        self._prompt_server_launch_dialog(on_ready=proceed_cb, startup=False)
+
+    def _prompt_server_launch_dialog(self, on_ready=None, startup: bool = False) -> None:
+        script, how = sc.discover_start_script(self.server_start_var.get().strip())
+        if not script:
+            messagebox.showwarning("No start.bat found", "Set 'Server start' or place start.bat in the builder folder.")
+            return
+        hw = sc.detect_hardware()
+        cur = sc.parse_start_bat(script)
+        work_kind = "quick" if not self.autonomous_var.get() else "coding"
+        rec = sc.recommend_server_params(hw, cur, work_kind=work_kind)
+
+        win = tk.Toplevel(self)
+        win.title("LLM Server Launch & Hardware Tuning")
+        win.configure(bg=THEME["bg"])
+        win.resizable(False, False)
+        win.transient(self)
+        win.grab_set()
+
+        wrap = ttk.Frame(win, padding=16)
+        wrap.pack(fill="both", expand=True)
+
+        ttk.Label(wrap, text="Start & Tune Local LLM Server", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(wrap, text=f"Script: {script} ({how})", style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
+
+        hw_card = ttk.LabelFrame(wrap, text="Detected Hardware & Recommendation", padding=10)
+        hw_card.pack(fill="x", pady=(0, 10))
+        hw_line = (
+            f"GPU: {hw.get('gpu_name')} ({hw.get('vram_gb', 0)} GB VRAM)   |   "
+            f"RAM: {hw.get('ram_gb', 0)} GB   |   CPU: {hw.get('cpu_count', '?')} threads"
+        )
+        ttk.Label(hw_card, text=hw_line).pack(anchor="w")
+        ttk.Label(hw_card, text=rec["reason"], style="CardMuted.TLabel", wraplength=540).pack(anchor="w", pady=(6, 0))
+
+        form = ttk.LabelFrame(wrap, text="Server Parameters (editable before start)", padding=10)
+        form.pack(fill="x", pady=(0, 10))
+
+        ctx_var = tk.StringVar(value=rec["ctx"])
+        kv_var = tk.StringVar(value=rec["kv-mode"])
+        head_var = tk.StringVar(value=rec["vram-headroom"])
+        sleep_var = tk.StringVar(value=rec["idle-sleep"])
+        port_var = tk.StringVar(value=rec["port"])
+        tok_var = tk.IntVar(value=int(rec["base_tokens"]))
+
+        rows = [
+            ("Context (--ctx):", ctx_var, ("8192", "16384", "24576", "32768"), f"current in bat: {cur.get('ctx', '?')}"),
+            ("KV Cache (--kv-mode):", kv_var, ("int4", "int8", "fp16"), f"current in bat: {cur.get('kv-mode', '?')}"),
+            ("VRAM Headroom MB (--vram-headroom):", head_var, None, f"current in bat: {cur.get('vram-headroom', '?')}"),
+            ("Idle Sleep sec (--idle-sleep):", sleep_var, None, f"current in bat: {cur.get('idle-sleep', '?')}"),
+            ("Port (--port):", port_var, None, f"current in bat: {cur.get('port', '8087')}"),
+        ]
+        for idx, (lbl, var, choices, note) in enumerate(rows):
+            ttk.Label(form, text=lbl).grid(row=idx, column=0, sticky="w", pady=4)
+            if choices:
+                ttk.Combobox(form, textvariable=var, values=choices, width=14).grid(row=idx, column=1, padx=8, pady=4, sticky="w")
+            else:
+                ttk.Entry(form, textvariable=var, width=16).grid(row=idx, column=1, padx=8, pady=4, sticky="w")
+            ttk.Label(form, text=note, style="CardMuted.TLabel").grid(row=idx, column=2, sticky="w")
+
+        ttk.Label(form, text="Builder Base Tokens:").grid(row=len(rows), column=0, sticky="w", pady=4)
+        ttk.Spinbox(form, from_=512, to=32768, increment=512, textvariable=tok_var, width=14).grid(row=len(rows), column=1, padx=8, pady=4, sticky="w")
+        ttk.Label(form, text=f"current in UI: {self.max_tokens_var.get()}", style="CardMuted.TLabel").grid(row=len(rows), column=2, sticky="w")
+
+        save_bat_var = tk.BooleanVar(value=True)
+        apply_tok_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(wrap, text="Save updated flags to start.bat", variable=save_bat_var).pack(anchor="w")
+        ttk.Checkbutton(wrap, text="Apply recommended Base Tokens & port to Builder UI", variable=apply_tok_var).pack(anchor="w", pady=(2, 10))
+
+        btns = ttk.Frame(wrap)
+        btns.pack(fill="x")
+
+        def do_start(apply_edits: bool) -> None:
+            if apply_edits:
+                updates = {
+                    "ctx": ctx_var.get().strip(),
+                    "kv-mode": kv_var.get().strip(),
+                    "vram-headroom": head_var.get().strip(),
+                    "idle-sleep": sleep_var.get().strip(),
+                    "port": port_var.get().strip(),
+                }
+                if save_bat_var.get():
+                    try:
+                        sc.update_start_bat(script, updates)
+                        self._append_log(f"[server] Updated {script} with {updates}")
+                    except Exception as e:
+                        messagebox.showerror("Failed to update start.bat", str(e), parent=win)
+                        return
+                if apply_tok_var.get():
+                    self.max_tokens_var.set(int(tok_var.get()))
+                    p = port_var.get().strip()
+                    if p.isdigit():
+                        cur_url = self.url_var.get().strip() or ab.API_URL
+                        self.url_var.set(cur_url.replace(f":{sc.port_from_url(cur_url)}", f":{p}"))
+            win.destroy()
+            self._launch_and_wait_server(script, on_ready=on_ready)
+
+        ttk.Button(btns, text="Apply & Start Server", style="Primary.TButton", command=lambda: do_start(True)).pack(side="left")
+        ttk.Button(btns, text="Start As-Is", command=lambda: do_start(False)).pack(side="left", padx=8)
+        ttk.Button(btns, text="Skip" if startup else "Cancel", command=win.destroy).pack(side="right")
+
+    def _launch_and_wait_server(self, script: str, on_ready=None) -> None:
+        url = self.url_var.get().strip() or ab.API_URL
+        self._set_busy(True)
+        self._base_status = "Starting LLM server (waiting for /v1/models)"
+        self._set_phase_badge("starting")
+        self._append_log(f"[server] Launching {script}...")
+
+        def wait_worker() -> None:
+            try:
+                sc.launch_start_script(script)
+                ctrl = sc.ServerController(sc.ServerConfig(api_url=url, start_cmd=script), log=lambda m: self.events.put(("log", m)))
+                ok = ctrl.wait_ready(self.abort_ctrl, timeout=180)
+                if ok:
+                    self.events.put(("log", "[server] LLM server is ready (/v1/models 200)."))
+                    self.events.put(("status", "LLM server ready"))
+                    if on_ready:
+                        self.after(50, on_ready)
+                else:
+                    self.events.put(("error", "LLM server did not become ready within 180s. Check the server console window."))
+            except Exception as e:
+                self.events.put(("error", f"Failed to launch server: {e}"))
+            finally:
+                self.events.put(("done", None))
+
+        threading.Thread(target=wait_worker, daemon=True).start()
+
     def _start_contract(self) -> None:
         goal = self._goal()
         if not goal:
             messagebox.showwarning("Missing prompt", "Enter a project goal first.")
             return
+        self._ensure_server_or_prompt(lambda: self._run_contract_now(goal))
+
+    def _run_contract_now(self, goal: str) -> None:
         cfg = self._snapshot_cfg()
         self.current_goal = goal
         if self.clear_thoughts_var.get():
@@ -722,6 +874,9 @@ class AutoBuildGUI(tk.Tk):
         if not goal:
             messagebox.showwarning("Missing prompt", "Enter a project goal first.")
             return
+        self._ensure_server_or_prompt(lambda: self._run_plan_now(goal))
+
+    def _run_plan_now(self, goal: str) -> None:
         cfg = self._snapshot_cfg()
         self.current_goal = goal
         if self.clear_thoughts_var.get():
@@ -739,6 +894,9 @@ class AutoBuildGUI(tk.Tk):
         if not goal:
             messagebox.showwarning("Missing prompt", "Enter a project goal or load a plan first.")
             return
+        self._ensure_server_or_prompt(lambda: self._run_build_now(goal, force_continue))
+
+    def _run_build_now(self, goal: str, force_continue: bool = False) -> None:
         cfg = self._snapshot_cfg()
         if force_continue:
             cfg.halt_on_failure = False
@@ -763,6 +921,9 @@ class AutoBuildGUI(tk.Tk):
 
     def _start_auto_repair(self) -> None:
         goal = self._goal() or "Fix the build errors."
+        self._ensure_server_or_prompt(lambda: self._run_auto_repair_now(goal))
+
+    def _run_auto_repair_now(self, goal: str) -> None:
         cfg = self._snapshot_cfg()
         if cfg.max_repairs <= 0:
             cfg.max_repairs = 1
