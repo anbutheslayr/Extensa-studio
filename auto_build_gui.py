@@ -14,18 +14,29 @@ LANGUAGE_CHOICES = ["auto", "c", "c++", "cmake", "python", "typescript", "javasc
 UI_STATE_FILE = ".autobuild_ui.json"
 
 THEME = {
-    "bg": "#0b1020",
-    "panel": "#131b2e",
-    "panel_alt": "#1a2540",
-    "border": "#2a3a5e",
-    "text": "#e6edf7",
-    "muted": "#8fa3c4",
+    "bg": "#080c14",
+    "panel": "#101726",
+    "panel_alt": "#182235",
+    "border": "#23304a",
+    "text": "#f1f5f9",
+    "muted": "#94a3b8",
     "accent": "#38bdf8",
-    "accent_dark": "#0369a1",
-    "ok": "#22c55e",
+    "accent_dark": "#0284c7",
+    "ok": "#10b981",
     "warn": "#f59e0b",
-    "err": "#ef4444",
-    "editor": "#070b16",
+    "err": "#f43f5e",
+    "editor": "#060911",
+}
+
+PHASE_COLORS = {
+    "idle": ("#182235", "#94a3b8"),
+    "starting": ("#1e293b", "#38bdf8"),
+    "prefill": ("#1e293b", "#a78bfa"),
+    "thinking": ("#2e1f47", "#c084fc"),
+    "coding": ("#0c2d48", "#38bdf8"),
+    "compiling": ("#2d2109", "#fbbf24"),
+    "ok": ("#062e24", "#34d399"),
+    "error": ("#3b0d19", "#fb7185"),
 }
 
 
@@ -67,43 +78,53 @@ class AutoBuildGUI(tk.Tk):
 
         style.configure(".", background=THEME["bg"], foreground=THEME["text"], font=("Segoe UI", 9))
         style.configure("TFrame", background=THEME["bg"])
+        style.configure("Card.TFrame", background=THEME["panel"])
         style.configure("TLabelframe", background=THEME["panel"], foreground=THEME["accent"], bordercolor=THEME["border"], relief="solid", borderwidth=1)
         style.configure("TLabelframe.Label", background=THEME["panel"], foreground=THEME["accent"], font=("Segoe UI Semibold", 9))
         style.configure("TLabel", background=THEME["panel"], foreground=THEME["text"])
-        style.configure("Title.TLabel", background=THEME["bg"], foreground=THEME["text"], font=("Segoe UI Semibold", 14))
-        style.configure("Badge.TLabel", background=THEME["panel_alt"], foreground=THEME["accent"], padding=(8, 3), font=("Consolas", 9))
+        style.configure("Title.TLabel", background=THEME["bg"], foreground=THEME["text"], font=("Segoe UI Semibold", 15))
+        style.configure("Subtitle.TLabel", background=THEME["bg"], foreground=THEME["muted"], font=("Segoe UI", 9))
+        style.configure("Badge.TLabel", background=THEME["panel_alt"], foreground=THEME["accent"], padding=(10, 4), font=("Consolas", 9))
+        style.configure("Phase.TLabel", background=THEME["panel_alt"], foreground=THEME["muted"], padding=(10, 4), font=("Segoe UI Semibold", 8))
         style.configure("Muted.TLabel", background=THEME["bg"], foreground=THEME["muted"], font=("Segoe UI", 9))
-        style.configure("Status.TLabel", background=THEME["bg"], foreground=THEME["accent"], font=("Segoe UI Semibold", 9))
+        style.configure("CardMuted.TLabel", background=THEME["panel"], foreground=THEME["muted"], font=("Segoe UI", 8))
+        style.configure("Status.TLabel", background=THEME["bg"], foreground=THEME["text"], font=("Segoe UI Semibold", 9))
 
-        style.configure("TEntry", fieldbackground=THEME["editor"], foreground=THEME["text"], insertcolor=THEME["accent"], bordercolor=THEME["border"])
-        style.configure("TSpinbox", fieldbackground=THEME["editor"], foreground=THEME["text"], arrowcolor=THEME["text"], bordercolor=THEME["border"])
-        style.configure("TCombobox", fieldbackground=THEME["editor"], foreground=THEME["text"], arrowcolor=THEME["text"], bordercolor=THEME["border"])
+        style.configure("TEntry", fieldbackground=THEME["editor"], foreground=THEME["text"], insertcolor=THEME["accent"], bordercolor=THEME["border"], padding=(6, 4))
+        style.configure("TSpinbox", fieldbackground=THEME["editor"], foreground=THEME["text"], arrowcolor=THEME["text"], bordercolor=THEME["border"], padding=(4, 3))
+        style.configure("TCombobox", fieldbackground=THEME["editor"], foreground=THEME["text"], arrowcolor=THEME["text"], bordercolor=THEME["border"], padding=(6, 3))
 
-        style.configure("TButton", background=THEME["panel_alt"], foreground=THEME["text"], bordercolor=THEME["border"], padding=(10, 5))
-        style.map("TButton", background=[("active", THEME["border"]), ("disabled", THEME["bg"])], foreground=[("disabled", THEME["muted"])])
+        style.configure("TButton", background=THEME["panel_alt"], foreground=THEME["text"], bordercolor=THEME["border"], relief="flat", padding=(11, 5), font=("Segoe UI", 9))
+        style.map("TButton", background=[("active", "#263552"), ("disabled", THEME["bg"])], foreground=[("disabled", THEME["muted"])])
 
-        style.configure("Primary.TButton", background="#0284c7", foreground="#ffffff", bordercolor=THEME["accent_dark"], padding=(12, 5))
-        style.map("Primary.TButton", background=[("active", THEME["accent"]), ("disabled", THEME["border"])])
+        style.configure("Primary.TButton", background=THEME["accent_dark"], foreground="#ffffff", bordercolor=THEME["accent"], relief="flat", padding=(14, 5), font=("Segoe UI Semibold", 9))
+        style.map("Primary.TButton", background=[("active", "#0ea5e9"), ("disabled", THEME["border"])])
 
-        style.configure("Stop.TButton", background="#991b1b", foreground="#ffffff", bordercolor="#ef4444", padding=(12, 5))
+        style.configure("Stop.TButton", background="#be123c", foreground="#ffffff", bordercolor=THEME["err"], relief="flat", padding=(12, 5), font=("Segoe UI Semibold", 9))
         style.map("Stop.TButton", background=[("active", THEME["err"]), ("disabled", THEME["border"])])
 
-        style.configure("TCheckbutton", background=THEME["panel"], foreground=THEME["text"])
-        style.configure("Horizontal.TProgressbar", troughcolor=THEME["editor"], background=THEME["accent"], bordercolor=THEME["border"])
-        style.configure("TNotebook", background=THEME["panel"], bordercolor=THEME["border"])
-        style.configure("TNotebook.Tab", background=THEME["panel_alt"], foreground=THEME["muted"], padding=(14, 6))
+        style.configure("TCheckbutton", background=THEME["panel"], foreground=THEME["text"], font=("Segoe UI", 9))
+        style.map("TCheckbutton", background=[("active", THEME["panel"])])
+        style.configure("Horizontal.TProgressbar", troughcolor=THEME["editor"], background=THEME["accent"], bordercolor=THEME["border"], thickness=6)
+        style.configure("TNotebook", background=THEME["panel"], bordercolor=THEME["border"], tabmargins=(4, 4, 0, 0))
+        style.configure("TNotebook.Tab", background=THEME["panel_alt"], foreground=THEME["muted"], padding=(14, 6), font=("Segoe UI Semibold", 9))
         style.map("TNotebook.Tab", background=[("selected", THEME["editor"])], foreground=[("selected", THEME["accent"])])
 
-        style.configure("Treeview", background=THEME["editor"], fieldbackground=THEME["editor"], foreground=THEME["text"], bordercolor=THEME["border"], rowheight=25)
-        style.configure("Treeview.Heading", background=THEME["panel_alt"], foreground=THEME["accent"], bordercolor=THEME["border"], font=("Segoe UI Semibold", 9))
-        style.map("Treeview", background=[("selected", "#1d4ed8")], foreground=[("selected", "#ffffff")])
+        style.configure("Treeview", background=THEME["editor"], fieldbackground=THEME["editor"], foreground=THEME["text"], bordercolor=THEME["border"], rowheight=28, font=("Segoe UI", 9))
+        style.configure("Treeview.Heading", background=THEME["panel_alt"], foreground=THEME["accent"], bordercolor=THEME["border"], font=("Segoe UI Semibold", 9), padding=(6, 4))
+        style.map("Treeview", background=[("selected", "#1e3a8a")], foreground=[("selected", "#ffffff")])
 
     def _build_ui(self) -> None:
-        top_bar = ttk.Frame(self, padding=(14, 10))
+        top_bar = ttk.Frame(self, padding=(14, 10, 14, 6))
         top_bar.pack(fill="x")
-        ttk.Label(top_bar, text="Extensa Overnight Builder", style="Title.TLabel").pack(side="left")
+        title_box = ttk.Frame(top_bar)
+        title_box.pack(side="left")
+        ttk.Label(title_box, text="Extensa Studio", style="Title.TLabel").pack(side="left")
+        ttk.Label(title_box, text="  ·  Autonomous Zero-Intervention Builder", style="Subtitle.TLabel").pack(side="left", pady=(4, 0))
         self.telemetry_badge = ttk.Label(top_bar, text="0 chars | 0.0s | tok: --", style="Badge.TLabel")
         self.telemetry_badge.pack(side="right")
+        self.phase_badge = ttk.Label(top_bar, text="IDLE", style="Phase.TLabel")
+        self.phase_badge.pack(side="right", padx=(0, 8))
 
         cfg = ttk.LabelFrame(self, text="Endpoint, Output & Budget", padding=10)
         cfg.pack(fill="x", padx=14, pady=(0, 8))
@@ -279,6 +300,15 @@ class AutoBuildGUI(tk.Tk):
         self.contract_text.pack(fill="both", expand=True)
         self.notebook.add(contract_tab, text="BUILD_CONTRACT.md")
 
+        err_tab = ttk.Frame(self.notebook, padding=8)
+        e_bar = ttk.Frame(err_tab)
+        e_bar.pack(fill="x", pady=(0, 6))
+        ttk.Button(e_bar, text="Reload Errors", command=self._load_errors_editor).pack(side="left")
+        ttk.Label(e_bar, text="Generated automatically if build/repair stops with unresolved issues.", style="CardMuted.TLabel").pack(side="left", padx=10)
+        self.errors_text = self._make_editor(err_tab, readonly=True)
+        self.errors_text.pack(fill="both", expand=True)
+        self.notebook.add(err_tab, text="BUILD_ERRORS.md")
+
         split.add(self.notebook, weight=2)
 
     def _make_editor(self, parent, height: int = 12, readonly: bool = False) -> tk.Text:
@@ -388,6 +418,7 @@ class AutoBuildGUI(tk.Tk):
             self.prompt_text.insert("1.0", goal)
         self._refresh_tree()
         self._load_contract_editor()
+        self._load_errors_editor()
         self._append_log(f"Workspace loaded: {out} ({len(tasks)} tasks)")
 
     def _load_spec(self) -> None:
@@ -404,6 +435,17 @@ class AutoBuildGUI(tk.Tk):
         if os.path.exists(paths["contract"]):
             with open(paths["contract"], "r", encoding="utf-8", errors="replace") as f:
                 self.contract_text.insert("1.0", f.read())
+
+    def _load_errors_editor(self) -> None:
+        err_path = os.path.join(self._out_dir(), ab.BUILD_ERRORS_FILENAME)
+        self.errors_text.configure(state="normal")
+        self.errors_text.delete("1.0", "end")
+        if os.path.isfile(err_path):
+            with open(err_path, "r", encoding="utf-8", errors="replace") as f:
+                self.errors_text.insert("1.0", f.read())
+        else:
+            self.errors_text.insert("1.0", "No BUILD_ERRORS.md in workspace (last build clean or not yet run).")
+        self.errors_text.configure(state="disabled")
 
     def _save_contract_editor(self) -> None:
         content = self.contract_text.get("1.0", "end").strip()
@@ -582,6 +624,13 @@ class AutoBuildGUI(tk.Tk):
         except Exception:
             pass
 
+    def _set_phase_badge(self, phase: str) -> None:
+        key = (phase or "idle").lower()
+        bg, fg = PHASE_COLORS.get(key, PHASE_COLORS["idle"])
+        style = ttk.Style(self)
+        style.configure("Phase.TLabel", background=bg, foreground=fg)
+        self.phase_badge.configure(text=key.upper())
+
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
         state = "disabled" if busy else "normal"
@@ -595,9 +644,11 @@ class AutoBuildGUI(tk.Tk):
             self._phase = "starting"
             self._last_chars = 0
             self._last_stream_el = 0.0
+            self._set_phase_badge("starting")
             self.after(250, self._heartbeat)
         else:
             self._phase = ""
+            self._set_phase_badge("idle")
 
     def _heartbeat(self) -> None:
         if not self.busy:
@@ -797,6 +848,7 @@ class AutoBuildGUI(tk.Tk):
             elif kind == "phase":
                 self._phase = payload
                 self._phase_t0 = time.time()
+                self._set_phase_badge(payload)
                 if payload == "prefill":
                     self._last_chars = 0
                     self._last_stream_el = 0.0
@@ -816,6 +868,7 @@ class AutoBuildGUI(tk.Tk):
                 self.status_var.set(payload)
             elif kind == "done":
                 self._set_busy(False)
+                self._load_errors_editor()
         self.after(90, self._poll_events)
 
     def _on_close(self) -> None:

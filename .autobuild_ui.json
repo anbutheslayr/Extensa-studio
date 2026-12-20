@@ -11,6 +11,7 @@
   "halt_on_fail": true,
   "auto_repair": true,
   "auto_restart": true,
+  "autonomous": true,
   "language": "auto",
   "build_cmd": "",
   "server_start": ""

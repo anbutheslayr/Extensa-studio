@@ -56,6 +56,8 @@ PLAN_FILENAME = "auto_plan.json"
 CONTRACT_FILENAME = "BUILD_CONTRACT.md"
 CONTRACT_META_FILENAME = ".build_contract_meta.json"
 SYMBOLS_FILENAME = ".symbols_manifest.json"
+BUILD_ERRORS_FILENAME = "BUILD_ERRORS.md"
+BUILD_ERRORS_JSON = "BUILD_ERRORS.json"
 LOG_FILENAME = "overnight.log"
 
 MAX_CONTEXT_CHARS_TOTAL = 14000
@@ -306,9 +308,14 @@ def extract_json_array(text: str) -> list:
 
 
 def write_text(path: str, text: str) -> None:
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:  # LF always: Makefiles/shell hate CRLF
+    """Atomically writes LF-normalized text via a staging temp file + os.replace."""
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:  # LF always: Makefiles/shell hate CRLF
         f.write(text)
+        f.flush()
+    os.replace(tmp, path)
 
 
 # ----------------------------------------------------------------------------- HTTP streaming
@@ -886,9 +893,19 @@ def _plan_meta(ctx: RunContext, goal: str) -> dict:
 
 
 # ----------------------------------------------------------------------------- symbols / context
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def update_symbols_manifest(output_dir: str, rel_path: str) -> None:
     paths = project_paths(output_dir)
-    summary = tcs.extract_symbol_summary(os.path.join(paths["root"], rel_path))
+    full = os.path.join(paths["root"], rel_path)
+    summary = tcs.extract_symbol_summary(full)
+    digest = _file_sha256(full) if os.path.isfile(full) else ""
     with _FILE_LOCK:
         manifest: dict = {}
         if os.path.exists(paths["symbols"]):
@@ -898,7 +915,37 @@ def update_symbols_manifest(output_dir: str, rel_path: str) -> None:
             except Exception:
                 manifest = {}
         manifest[rel_path] = summary
+        hashes = manifest.setdefault("_hashes", {})
+        if isinstance(hashes, dict) and digest:
+            hashes[rel_path] = digest
         _atomic_write_json(paths["symbols"], manifest)
+
+
+def verify_dependency_hashes(output_dir: str, rel_paths: list[str], log_fn: Callable[[str], None] | None = None) -> list[str]:
+    """Re-verifies SHA-256 hashes of completed dependencies; refreshes manifest if modified on disk."""
+    paths = project_paths(output_dir)
+    if not os.path.exists(paths["symbols"]):
+        return []
+    try:
+        with _FILE_LOCK, open(paths["symbols"], "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+    except Exception:
+        return []
+    hashes = manifest.get("_hashes") if isinstance(manifest, dict) else None
+    if not isinstance(hashes, dict):
+        return []
+    refreshed: list[str] = []
+    for rel in rel_paths:
+        full = os.path.join(paths["root"], rel)
+        if not os.path.isfile(full):
+            continue
+        cur = _file_sha256(full)
+        if hashes.get(rel) and hashes[rel] != cur:
+            update_symbols_manifest(output_dir, rel)
+            refreshed.append(rel)
+            if log_fn:
+                log_fn(f"[verify] Dependency {rel} changed on disk; refreshed symbol manifest.")
+    return refreshed
 
 
 def build_context_blob(ctx_files: list[str], contract_text: str, output_dir: str = DEFAULT_OUTPUT_DIR) -> str:
@@ -1063,6 +1110,114 @@ def repair_file(ctx: RunContext, goal: str, rel_path: str, err_lines: list[str],
     return True
 
 
+def clear_build_errors(output_dir: str) -> None:
+    for name in (BUILD_ERRORS_FILENAME, BUILD_ERRORS_JSON):
+        p = os.path.join(output_dir, name)
+        if os.path.isfile(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def write_build_errors(
+    root: str,
+    tc_name: str,
+    build_cmd: str,
+    reason: str,
+    raw_output: str,
+    diags: list[tcs.Diagnostic] | None = None,
+    attempts_log: list[dict] | None = None,
+    tasks: list[dict] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> str:
+    """Generates mandatory BUILD_ERRORS.md + BUILD_ERRORS.json escalation artifacts on unresolved failure."""
+    diags = diags or []
+    attempts_log = attempts_log or []
+    tasks = tasks or []
+    failing_files = sorted({d.file for d in diags if d.file})
+    impacted: dict[str, list[str]] = {}
+    all_files = [t.get("path", "") for t in tasks if t.get("path")] or list(tcs.iter_project_files(root))
+    for f in all_files:
+        deps = tcs.local_dependencies(root, f)
+        hit = [d for d in deps if d in failing_files]
+        if hit:
+            impacted[f] = hit
+
+    done_files = [t.get("path") for t in tasks if t.get("status") == "done"]
+    failed_files = [t.get("path") for t in tasks if t.get("status") == "failed"]
+    pending_files = [t.get("path") for t in tasks if t.get("status") not in ("done", "failed")]
+    hints = tcs.repair_hints_for(raw_output)
+
+    md_lines = [
+        "# BUILD_ERRORS.md — Failure Escalation Report",
+        "",
+        f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
+        f"Toolchain: `{tc_name}` | Build cmd: `{build_cmd or '(auto)'}`",
+        "",
+        "## 1. Executive Status",
+        f"- **Outcome:** FAILED — {reason}",
+        f"- **Tasks:** {len(done_files)} done, {len(failed_files)} failed, {len(pending_files)} pending",
+        f"- **Failing diagnostics:** {len(diags)} across {len(failing_files)} file(s): {', '.join(f'`{f}`' for f in failing_files) or 'unmapped'}",
+        "",
+        "## 2. Root-Cause Analysis",
+        f"- **Primary blocker:** {reason}",
+    ]
+    if hints:
+        md_lines.append(f"- **Detected patterns / guidance:**\n  {hints.replace(chr(10), chr(10) + '  ')}")
+    if diags:
+        md_lines.append("- **Top diagnostics:**")
+        for d in diags[:15]:
+            loc = f"{d.file}:{d.line}" if d.file else "(global)"
+            md_lines.append(f"  - `{loc}` [{d.severity}]: {d.message}")
+    if raw_output.strip():
+        md_lines += ["", "```text", raw_output.strip()[-2500:], "```"]
+
+    md_lines += ["", "## 3. Attempted Fixes Log (Chronological)"]
+    if attempts_log:
+        for a in attempts_log:
+            md_lines.append(
+                f"- **Pass {a.get('pass')}**: targets={a.get('targets')} | "
+                f"patched={a.get('patched')} | errors={a.get('errors_before')} | note={a.get('note', '')}"
+            )
+    else:
+        md_lines.append("- No repair passes were completed before stopping.")
+
+    md_lines += ["", "## 4. Cross-File Impact Map"]
+    if impacted:
+        for mod, deps in impacted.items():
+            md_lines.append(f"- `{mod}` depends on failing module(s): {', '.join(f'`{d}`' for d in deps)}")
+    else:
+        md_lines.append("- No downstream local dependencies mapped to failing files.")
+
+    md_lines += [
+        "",
+        "## 5. Exact Manual Next Steps",
+        f"1. Inspect the diagnostics above (and `{CONTRACT_FILENAME}` for interface mismatches).",
+        f"2. Run a local check: `python auto_build.py --output-dir \"{root}\" --check-only`",
+        f"3. After fixing or adjusting `--max-tokens` / `--server-start`, resume: `python auto_build.py --output-dir \"{root}\" --repair-only --autonomous`",
+        "",
+    ]
+    err_md = os.path.join(root, BUILD_ERRORS_FILENAME)
+    write_text(err_md, "\n".join(md_lines))
+    _atomic_write_json(
+        os.path.join(root, BUILD_ERRORS_JSON),
+        {
+            "generated_at": datetime.now().isoformat(),
+            "toolchain": tc_name,
+            "build_cmd": build_cmd,
+            "reason": reason,
+            "failing_files": failing_files,
+            "impacted_files": impacted,
+            "attempts": attempts_log,
+            "diagnostics": [{"file": d.file, "line": d.line, "severity": d.severity, "message": d.message} for d in diags[:50]],
+        },
+    )
+    if log_fn:
+        log_fn(f"[escalation] Wrote {err_md}")
+    return err_md
+
+
 def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = None) -> bool:
     """Autonomous check -> diagnose -> (deterministic fix | LLM fix) -> re-check loop for any supported toolchain."""
     cfg, root = ctx.cfg, ctx.root
@@ -1075,6 +1230,9 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
 
     prev_sig, stuck = "", 0
     total_passes = max(1, cfg.max_repairs)
+    attempts_log: list[dict] = []
+    last_diags: list[tcs.Diagnostic] = []
+    last_output = ""
     for pass_num in range(1, total_passes + 1):
         if ctx.abort.is_aborted:
             ctx.log("Auto-repair aborted by user.")
@@ -1082,30 +1240,35 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
         ctx.phase("compiling")
         ctx.status(f"Build check (pass {pass_num}/{total_passes})...")
         res = tcs.run_build(root, tc_name, cfg.build_cmd)
+        last_output = res.output
         if res.ok:
             note = f" (unverified: {res.skipped_reason})" if res.skipped_reason else ""
             ctx.log(f"[auto-repair] Build succeeded on pass {pass_num}{note}.")
+            clear_build_errors(root)
             if tasks is not None:
                 reconcile_tasks(root, tasks, build_ok=True)
                 save_plan(goal, tasks, output_dir=root)
                 ctx.tasks_changed(tasks)
             return True
         if cfg.max_repairs <= 0:
+            write_build_errors(root, tc_name, cfg.build_cmd, "Auto-repair disabled (max_repairs=0)", res.output, [], attempts_log, tasks, ctx.log)
             return False
 
         ctx.log(f"[auto-repair pass {pass_num}/{total_passes}] Build failed; diagnosing...")
         fixed_det = tcs.deterministic_autofix(root, tc_name, res.output)
         if fixed_det:
             ctx.log(f"[auto-repair] Deterministic fix applied (no LLM) to: {', '.join(fixed_det)}")
+            attempts_log.append({"pass": pass_num, "targets": fixed_det, "patched": fixed_det, "errors_before": 0, "note": "deterministic_autofix"})
             prev_sig = ""
             continue
 
         diags = tcs.parse_diagnostics(res.output, root)
+        last_diags = diags
         grouped = tcs.group_diagnostics(diags, tc_name, root, res.output, MAX_REPAIR_ERROR_CHARS)
         if not grouped:
-            ctx.log("[auto-repair] Could not map diagnostics to any project file and no build manifest exists.\n"
-                    f"  Toolchain: {tc_name}. Last output:\n{res.output[-1200:]}\n"
-                    "  Try --language/--build-cmd, or create the manifest. Stopping repair loop.")
+            reason = f"Could not map diagnostics to any project file (toolchain={tc_name})."
+            ctx.log("[auto-repair] " + reason + f"\n{res.output[-1200:]}\n  Try --language/--build-cmd, or create the manifest. Stopping repair loop.")
+            write_build_errors(root, tc_name, cfg.build_cmd, reason, res.output, diags, attempts_log, tasks, ctx.log)
             return False
         ctx.log("[auto-repair] diagnostics -> " + ", ".join(f"{f} ({len(v)})" for f, v in list(grouped.items())[:8]))
 
@@ -1113,7 +1276,9 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
         stuck = stuck + 1 if sig == prev_sig else 0
         prev_sig = sig
         if stuck >= 3:
-            ctx.log("[auto-repair] Same errors after three consecutive passes; stopping to avoid a loop.\n" + res.output[-1200:])
+            reason = "Same error signature repeated across 3 consecutive passes."
+            ctx.log(f"[auto-repair] {reason}\n" + res.output[-1200:])
+            write_build_errors(root, tc_name, cfg.build_cmd, reason, res.output, diags, attempts_log, tasks, ctx.log)
             return False
 
         # rank: most errors first; when stuck also try the interface files the failing files depend on
@@ -1131,6 +1296,7 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
                         targets.append(dep)
 
         repaired_any = False
+        patched_this_pass: list[str] = []
         for rel in targets:
             if ctx.abort.is_aborted:
                 return False
@@ -1140,6 +1306,7 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
             try:
                 if repair_file(ctx, goal, rel, grouped[rel], contract_text, tc_name, previous_failed=stuck >= 1):
                     repaired_any = True
+                    patched_this_pass.append(rel)
                     if tasks is not None:
                         for t in tasks:
                             if t.get("path") == rel:
@@ -1150,27 +1317,41 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
             except GenerationAborted:
                 return False
             except (ServerOOMError, ServerUnavailableError) as e:
-                ctx.log(f"[auto-repair] Server problem, stopping repair: {e}")
+                reason = f"Server/OOM error during repair of {rel}: {e}"
+                ctx.log(f"[auto-repair] {reason}")
+                attempts_log.append({"pass": pass_num, "targets": targets, "patched": patched_this_pass, "errors_before": len(diags), "note": reason})
+                write_build_errors(root, tc_name, cfg.build_cmd, reason, res.output, diags, attempts_log, tasks, ctx.log)
                 return False
             except Exception as e:
                 ctx.log(f"[auto-repair] Failed to patch {rel}: {e}")
+        attempts_log.append({
+            "pass": pass_num, "targets": targets, "patched": patched_this_pass,
+            "errors_before": len(diags), "note": "patched" if repaired_any else "no_changes",
+        })
         if not repaired_any:
             if stuck == 0 and pass_num < total_passes:
                 stuck = 1
                 ctx.log("[auto-repair] No files were patched; retrying next pass with dependency context.")
                 continue
-            ctx.log("[auto-repair] No files were patched; stopping repair loop.")
+            reason = "No files could be patched in repair pass."
+            ctx.log(f"[auto-repair] {reason} Stopping repair loop.")
+            write_build_errors(root, tc_name, cfg.build_cmd, reason, res.output, diags, attempts_log, tasks, ctx.log)
             return False
 
+    ctx.phase("compiling")
     res = tcs.run_build(root, tc_name, cfg.build_cmd)
     if res.ok:
         ctx.log("[auto-repair] Build succeeded after repair passes.")
+        clear_build_errors(root)
         if tasks is not None:
             reconcile_tasks(root, tasks, build_ok=True)
             save_plan(goal, tasks, output_dir=root)
             ctx.tasks_changed(tasks)
         return True
-    ctx.log(f"[auto-repair] Build still failing after {cfg.max_repairs} passes:\n{res.output[-1500:]}")
+    last_diags = tcs.parse_diagnostics(res.output, root)
+    reason = f"Build still failing after {total_passes} repair passes."
+    ctx.log(f"[auto-repair] {reason}\n{res.output[-1500:]}")
+    write_build_errors(root, tc_name, cfg.build_cmd, reason, res.output, last_diags, attempts_log, tasks, ctx.log)
     return False
 
 
@@ -1236,6 +1417,7 @@ def execute_tasks(ctx: RunContext, goal: str, tasks: list[dict]) -> bool:
         ctx.status(f"[{i}/{total}] Building {rel} (tokens={cfg.max_tokens})...")
         ctx.log(f"{render_progress(tasks)} ({i}/{total}) BUILD {rel} (max_tokens={cfg.max_tokens})")
         os.makedirs(os.path.dirname(full) or root, exist_ok=True)
+        verify_dependency_hashes(root, task.get("context_files", []), log_fn=ctx.log)
         ctx_blob = build_context_blob(task.get("context_files", []), contract_text, output_dir=root)
         user_prompt = f"Project goal: {goal[:1500]}\nTarget file: {rel}\nTask: {task['prompt']}\n{ctx_blob}"
         t0 = time.time()
@@ -1260,6 +1442,7 @@ def execute_tasks(ctx: RunContext, goal: str, tasks: list[dict]) -> bool:
             ctx.tasks_changed(tasks)
             ctx.log(f"SERVER PROBLEM on {rel}: {e}")
             ctx.log("Stopping the queue (even with 'continue on error') so the server is not hammered. Fix the server, then Resume.")
+            write_build_errors(root, tc_name, cfg.build_cmd, f"Server/OOM failure on {rel}: {e}", str(e), [], [], tasks, ctx.log)
             return False
         except Exception as e:
             task["status"] = "failed"
@@ -1269,6 +1452,7 @@ def execute_tasks(ctx: RunContext, goal: str, tasks: list[dict]) -> bool:
             ctx.log(f"{render_progress(tasks)} FAIL {rel}: {e}")
             if cfg.halt_on_failure:
                 ctx.log("Halting queue to preserve cross-file coherence. Fix/retry this file before continuing.")
+                write_build_errors(root, tc_name, cfg.build_cmd, f"Task {rel} failed (halt_on_failure=True): {e}", str(e), [], [], tasks, ctx.log)
                 return False
 
     for p in tcs.check_contract_consistency(root, [t["path"] for t in tasks], contract_text):
@@ -1279,16 +1463,25 @@ def execute_tasks(ctx: RunContext, goal: str, tasks: list[dict]) -> bool:
         ctx.status(f"Compile/repair (up to {cfg.max_repairs} passes)...")
         build_ok = repair_failed_builds(ctx, goal, tasks)
     elif not ctx.abort.is_aborted:
+        ctx.phase("compiling")
         ctx.status("Build check...")
         res = tcs.run_build(root, tc_name, cfg.build_cmd)
         build_ok = res.ok
         ctx.log(f"[build] {'OK' if res.ok else 'FAILED'}\n{res.output[-1500:]}")
+        if not build_ok:
+            write_build_errors(root, tc_name, cfg.build_cmd, "Build check failed (auto-repair disabled).", res.output, tcs.parse_diagnostics(res.output, root), [], tasks, ctx.log)
+    if any(t.get("status") != "done" for t in tasks):
+        all_ok = False
     reconcile_tasks(root, tasks, build_ok=build_ok if all_ok else None)
     save_plan(goal, tasks, output_dir=root)
     ctx.tasks_changed(tasks)
     arts = collect_artifacts(root)
     if arts:
         ctx.log("[artifacts] " + ", ".join(arts))
+    repaired_cnt = sum(int(t.get("repairs", 0) or 0) for t in tasks)
+    err_md = os.path.join(root, BUILD_ERRORS_FILENAME)
+    err_note = f" | errors_report={err_md}" if os.path.isfile(err_md) and not (all_ok and build_ok) else ""
+    ctx.log(f"[ledger] status={'PASS' if (all_ok and build_ok) else 'FAIL'} | tasks={render_progress(tasks)} | repairs_applied={repaired_cnt}{err_note}")
     return all_ok and build_ok
 
 
