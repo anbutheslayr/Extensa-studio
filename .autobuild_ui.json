@@ -4,8 +4,11 @@
   "effort": "default",
   "max_tasks": 10,
   "max_tokens": 4096,
+  "max_repairs": 4,
   "output_dir": "D:\\Ai projs\\large test",
   "show_thoughts": true,
   "clear_thoughts": true,
-  "halt_on_fail": true
+  "halt_on_fail": true,
+  "auto_repair": true,
+  "auto_restart": true
 }

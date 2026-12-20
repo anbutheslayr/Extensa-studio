@@ -29,8 +29,8 @@ class AutoBuildGUI(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Extensa Overnight Builder — Studio v2")
-        self.geometry("1320x880")
-        self.minsize(1020, 680)
+        self.geometry("1340x900")
+        self.minsize(1040, 700)
 
         self.events: queue.Queue = queue.Queue()
         self.abort_ctrl = ab.AbortController()
@@ -98,7 +98,7 @@ class AutoBuildGUI(tk.Tk):
 
         ttk.Label(cfg, text="API URL:").grid(row=0, column=0, sticky="w")
         self.url_var = tk.StringVar(value=ab.API_URL)
-        ttk.Entry(cfg, textvariable=self.url_var, width=30).grid(row=0, column=1, padx=(4, 10), sticky="ew")
+        ttk.Entry(cfg, textvariable=self.url_var, width=28).grid(row=0, column=1, padx=(4, 10), sticky="ew")
 
         ttk.Label(cfg, text="Model:").grid(row=0, column=2, sticky="w")
         self.model_var = tk.StringVar(value=ab.MODEL)
@@ -114,15 +114,18 @@ class AutoBuildGUI(tk.Tk):
 
         ttk.Label(cfg, text="Base Tokens:").grid(row=0, column=8, sticky="w")
         self.max_tokens_var = tk.IntVar(value=4096)
-        ttk.Spinbox(cfg, from_=512, to=32768, increment=512, textvariable=self.max_tokens_var, width=7).grid(row=0, column=9, padx=(4, 0))
+        ttk.Spinbox(cfg, from_=512, to=32768, increment=512, textvariable=self.max_tokens_var, width=6).grid(row=0, column=9, padx=(4, 10))
+
+        ttk.Label(cfg, text="Repairs:").grid(row=0, column=10, sticky="w")
+        self.max_repairs_var = tk.IntVar(value=ab.MAX_REPAIR_PASSES)
+        ttk.Spinbox(cfg, from_=0, to=8, textvariable=self.max_repairs_var, width=4).grid(row=0, column=11, padx=(4, 0))
 
         ttk.Label(cfg, text="Output Dir:").grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.out_dir_var = tk.StringVar(value=os.path.abspath(ab.DEFAULT_OUTPUT_DIR))
-        out_entry = ttk.Entry(cfg, textvariable=self.out_dir_var)
-        out_entry.grid(row=1, column=1, columnspan=6, padx=(4, 6), pady=(8, 0), sticky="ew")
-        ttk.Button(cfg, text="Browse...", command=self._choose_output_dir).grid(row=1, column=7, pady=(8, 0))
-        ttk.Button(cfg, text="Load Dir", command=self._reload_workspace).grid(row=1, column=8, padx=(6, 0), pady=(8, 0))
-        ttk.Button(cfg, text="Open Dir", command=self._open_output_dir).grid(row=1, column=9, padx=(6, 0), pady=(8, 0))
+        ttk.Entry(cfg, textvariable=self.out_dir_var).grid(row=1, column=1, columnspan=7, padx=(4, 6), pady=(8, 0), sticky="ew")
+        ttk.Button(cfg, text="Browse...", command=self._choose_output_dir).grid(row=1, column=8, pady=(8, 0))
+        ttk.Button(cfg, text="Load Dir", command=self._reload_workspace).grid(row=1, column=9, padx=(6, 0), pady=(8, 0))
+        ttk.Button(cfg, text="Open Dir", command=self._open_output_dir).grid(row=1, column=10, columnspan=2, padx=(6, 0), pady=(8, 0))
 
         goal_card = ttk.LabelFrame(self, text="Project Goal / Spec", padding=10)
         goal_card.pack(fill="x", padx=14, pady=(0, 8))
@@ -142,7 +145,9 @@ class AutoBuildGUI(tk.Tk):
         self.force_btn.pack(side="left", padx=6)
         self.stop_btn = ttk.Button(btns, text="Stop Now", style="Stop.TButton", command=self._abort_now, state="disabled")
         self.stop_btn.pack(side="left")
-        ttk.Button(btns, text="Syntax Check", command=self._start_syntax_check).pack(side="right")
+        self.repair_btn = ttk.Button(btns, text="Auto-Repair", command=self._start_auto_repair)
+        self.repair_btn.pack(side="right")
+        ttk.Button(btns, text="Syntax Check", command=self._start_syntax_check).pack(side="right", padx=(0, 6))
         ttk.Button(btns, text="Export Log", command=self._export_log).pack(side="right", padx=(0, 6))
 
         opts = ttk.Frame(goal_card)
@@ -153,6 +158,10 @@ class AutoBuildGUI(tk.Tk):
         ttk.Checkbutton(opts, text="Clear per file", variable=self.clear_thoughts_var).pack(side="left", padx=(12, 0))
         self.halt_on_fail_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text="Strict coherence (stop on failure)", variable=self.halt_on_fail_var).pack(side="left", padx=(12, 0))
+        self.auto_repair_var = tk.BooleanVar(value=ab.AUTO_REPAIR_ON_BUILD_FAIL)
+        ttk.Checkbutton(opts, text="Auto-repair compile errors", variable=self.auto_repair_var).pack(side="left", padx=(12, 0))
+        self.auto_restart_var = tk.BooleanVar(value=ab.AUTO_RESTART_ON_OOM)
+        ttk.Checkbutton(opts, text="Auto-restart on OOM", variable=self.auto_restart_var).pack(side="left", padx=(12, 0))
         ttk.Label(opts, text="Auto-escalate: +1536 tok x3 on finish=length", style="Muted.TLabel").pack(side="right")
 
         prog = ttk.Frame(self, padding=(14, 0, 14, 8))
@@ -243,7 +252,7 @@ class AutoBuildGUI(tk.Tk):
         split.add(self.notebook, weight=2)
 
     def _make_editor(self, parent, height: int = 12, readonly: bool = False) -> tk.Text:
-        txt = tk.Text(
+        return tk.Text(
             parent,
             height=height,
             wrap="word",
@@ -256,7 +265,6 @@ class AutoBuildGUI(tk.Tk):
             pady=6,
             font=("Consolas", 10),
         )
-        return txt
 
     def _bind_shortcuts(self) -> None:
         self.bind("<Control-s>", lambda _e: self._save_contract_editor())
@@ -292,11 +300,15 @@ class AutoBuildGUI(tk.Tk):
                 self.max_tasks_var.set(int(st["max_tasks"]))
             if st.get("max_tokens"):
                 self.max_tokens_var.set(int(st["max_tokens"]))
+            if "max_repairs" in st:
+                self.max_repairs_var.set(int(st["max_repairs"]))
             if st.get("output_dir"):
                 self.out_dir_var.set(st["output_dir"])
             self.show_thoughts_var.set(bool(st.get("show_thoughts", True)))
             self.clear_thoughts_var.set(bool(st.get("clear_thoughts", True)))
             self.halt_on_fail_var.set(bool(st.get("halt_on_fail", True)))
+            self.auto_repair_var.set(bool(st.get("auto_repair", ab.AUTO_REPAIR_ON_BUILD_FAIL)))
+            self.auto_restart_var.set(bool(st.get("auto_restart", ab.AUTO_RESTART_ON_OOM)))
         except Exception:
             pass
 
@@ -310,10 +322,13 @@ class AutoBuildGUI(tk.Tk):
                         "effort": self.effort_var.get(),
                         "max_tasks": int(self.max_tasks_var.get()),
                         "max_tokens": int(self.max_tokens_var.get()),
+                        "max_repairs": int(self.max_repairs_var.get()),
                         "output_dir": self._out_dir(),
                         "show_thoughts": self.show_thoughts_var.get(),
                         "clear_thoughts": self.clear_thoughts_var.get(),
                         "halt_on_fail": self.halt_on_fail_var.get(),
+                        "auto_repair": self.auto_repair_var.get(),
+                        "auto_restart": self.auto_restart_var.get(),
                     },
                     f,
                     indent=2,
@@ -467,14 +482,17 @@ class AutoBuildGUI(tk.Tk):
         self.thought_text.see("end")
         self.thought_text.configure(state="disabled")
 
-    def _cfg(self) -> tuple[str, str, str, int, int, str]:
+    def _cfg(self) -> tuple[str, str, str, int, int, int, str]:
         self._save_ui_state()
+        ab.AUTO_RESTART_ON_OOM = bool(self.auto_restart_var.get())
+        ab.AUTO_REPAIR_ON_BUILD_FAIL = bool(self.auto_repair_var.get())
         return (
             self.url_var.get().strip() or ab.API_URL,
             self.model_var.get().strip() or ab.MODEL,
             self.effort_var.get() or "default",
             int(self.max_tasks_var.get()),
             int(self.max_tokens_var.get()),
+            int(self.max_repairs_var.get()),
             self._out_dir(),
         )
 
@@ -484,6 +502,7 @@ class AutoBuildGUI(tk.Tk):
         self.plan_btn.configure(state=state)
         self.run_btn.configure(state=state)
         self.force_btn.configure(state=state)
+        self.repair_btn.configure(state=state)
         self.stop_btn.configure(state="normal" if busy else "disabled")
 
     def _abort_now(self) -> None:
@@ -496,7 +515,7 @@ class AutoBuildGUI(tk.Tk):
         if not goal:
             messagebox.showwarning("Missing prompt", "Enter a project goal first.")
             return
-        api_url, model, effort, max_tasks, max_tokens, out_dir = self._cfg()
+        api_url, model, effort, max_tasks, max_tokens, _max_repairs, out_dir = self._cfg()
         self.current_goal = goal
         self.abort_ctrl.reset()
         self._set_busy(True)
@@ -534,7 +553,7 @@ class AutoBuildGUI(tk.Tk):
         if not goal:
             messagebox.showwarning("Missing prompt", "Enter a project goal first.")
             return
-        api_url, model, effort, max_tasks, max_tokens, out_dir = self._cfg()
+        api_url, model, effort, max_tasks, max_tokens, _max_repairs, out_dir = self._cfg()
         self.current_goal = goal
         self.abort_ctrl.reset()
         self._set_busy(True)
@@ -574,19 +593,19 @@ class AutoBuildGUI(tk.Tk):
         if not goal:
             messagebox.showwarning("Missing prompt", "Enter a project goal or load a plan first.")
             return
-        api_url, model, effort, max_tasks, max_tokens, out_dir = self._cfg()
+        api_url, model, effort, max_tasks, max_tokens, max_repairs, out_dir = self._cfg()
         self.current_goal = goal
         self.abort_ctrl.reset()
         self._set_busy(True)
         halt = False if force_continue else self.halt_on_fail_var.get()
         self.worker = threading.Thread(
             target=self._build_worker,
-            args=(goal, max_tasks, max_tokens, api_url, model, effort, out_dir, halt),
+            args=(goal, max_tasks, max_tokens, max_repairs, api_url, model, effort, out_dir, halt),
             daemon=True,
         )
         self.worker.start()
 
-    def _build_worker(self, goal, max_tasks, max_tokens, api_url, model, effort, out_dir, halt_on_fail) -> None:
+    def _build_worker(self, goal, max_tasks, max_tokens, max_repairs, api_url, model, effort, out_dir, halt_on_fail) -> None:
         paths = ab.project_paths(out_dir)
         os.makedirs(paths["root"], exist_ok=True)
         try:
@@ -627,6 +646,7 @@ class AutoBuildGUI(tk.Tk):
                 "Keep every type, struct field, and function signature compatible with context files."
             )
             total = len(self.tasks)
+            all_ok = True
             for idx, task in enumerate(self.tasks, 1):
                 if self.abort_ctrl.is_aborted:
                     self.events.put(("log", "Build aborted by user."))
@@ -690,6 +710,7 @@ class AutoBuildGUI(tk.Tk):
                     return
                 except Exception as file_err:
                     task["status"] = "failed"
+                    all_ok = False
                     ab.save_plan(goal, self.tasks, output_dir=out_dir)
                     self.events.put(("plan_done", self.tasks))
                     self.events.put(("log", f"[{idx}/{total}] FAIL {rel_path}: {file_err}"))
@@ -697,12 +718,67 @@ class AutoBuildGUI(tk.Tk):
                         self.events.put(("error", f"Halted at {rel_path} to keep queue coherent."))
                         return
 
-            self.events.put(("status", "Queue complete"))
+            if self.auto_repair_var.get() and max_repairs > 0 and not self.abort_ctrl.is_aborted:
+                self.events.put(("status", f"Running autonomous compile/repair (up to {max_repairs} passes)..."))
+                self.events.put(("log", f"[auto-repair] Starting build/repair loop ({max_repairs} max passes)."))
+                rep_ok = ab.repair_failed_builds(
+                    goal=goal,
+                    tasks=self.tasks,
+                    max_repairs=max_repairs,
+                    max_tokens=max_tokens,
+                    api_url=api_url,
+                    model=model,
+                    reasoning_effort=effort,
+                    output_dir=out_dir,
+                    abort_ctrl=self.abort_ctrl,
+                )
+                self.events.put(("plan_done", self.tasks))
+                self.events.put(("status", "Queue & build OK" if (all_ok and rep_ok) else "Completed with build/repair errors"))
+            else:
+                self.events.put(("status", "Queue complete"))
         except ab.GenerationAborted:
             self.events.put(("log", "Build aborted."))
             self.events.put(("status", "Aborted"))
         except Exception as e:
             self.events.put(("error", f"Build error: {e}"))
+        finally:
+            self.events.put(("done", None))
+
+    def _start_auto_repair(self) -> None:
+        goal = self.prompt_text.get("1.0", "end").strip() or self.current_goal or "Fix C11 build errors."
+        api_url, model, effort, _max_tasks, max_tokens, max_repairs, out_dir = self._cfg()
+        self.current_goal = goal
+        self.abort_ctrl.reset()
+        self._set_busy(True)
+        self.status_var.set(f"Auto-repairing (up to {max_repairs} passes)...")
+        self.worker = threading.Thread(
+            target=self._repair_worker,
+            args=(goal, max_repairs, max_tokens, api_url, model, effort, out_dir),
+            daemon=True,
+        )
+        self.worker.start()
+
+    def _repair_worker(self, goal, max_repairs, max_tokens, api_url, model, effort, out_dir) -> None:
+        try:
+            ok = ab.repair_failed_builds(
+                goal=goal,
+                tasks=self.tasks,
+                max_repairs=max_repairs,
+                max_tokens=max_tokens,
+                api_url=api_url,
+                model=model,
+                reasoning_effort=effort,
+                output_dir=out_dir,
+                abort_ctrl=self.abort_ctrl,
+            )
+            self.events.put(("plan_done", self.tasks))
+            self.events.put(("log", f"[auto-repair] {'SUCCEEDED' if ok else 'FAILED'}"))
+            self.events.put(("status", "Auto-repair OK" if ok else "Auto-repair finished with errors"))
+        except ab.GenerationAborted:
+            self.events.put(("log", "Auto-repair aborted."))
+            self.events.put(("status", "Aborted"))
+        except Exception as e:
+            self.events.put(("error", f"Auto-repair error: {e}"))
         finally:
             self.events.put(("done", None))
 

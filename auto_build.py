@@ -15,12 +15,16 @@ API_URL = "http://127.0.0.1:8087/v1/chat/completions"
 MODEL = "qwen4-35b-a3b"
 DEFAULT_OUTPUT_DIR = "."
 
-EXTENSA_DIR = os.environ.get("EXTENSA_DIR", r"D:\Ai projs\Extensa-builder")
+EXTENSA_DIR = os.environ.get("EXTENSA_DIR", r"D:\extensa")
 EXTENSA_START_BAT = os.environ.get("EXTENSA_START_BAT", os.path.join(EXTENSA_DIR, "start.bat"))
 AUTO_RESTART_ON_OOM = True
 MAX_SERVER_RESTARTS = 3
 SERVER_READY_TIMEOUT_SEC = 180
 SERVER_RESTART_COOLDOWN_SEC = 20
+
+AUTO_REPAIR_ON_BUILD_FAIL = True
+MAX_REPAIR_PASSES = 3
+MAX_REPAIR_ERROR_CHARS = 3500
 
 PLAN_FILENAME = "auto_plan.json"
 CONTRACT_FILENAME = "BUILD_CONTRACT.md"
@@ -184,7 +188,6 @@ def restart_extensa_server(
             output_dir,
         )
 
-        # Terminate wedged extensa.exe instances so start.bat loop cleanly reloads.
         try:
             subprocess.run(
                 ["taskkill", "/F", "/IM", "extensa.exe"],
@@ -931,8 +934,25 @@ def load_plan(output_dir: str = DEFAULT_OUTPUT_DIR) -> tuple[str, list[dict]]:
     return data.get("goal", ""), data.get("tasks", [])
 
 
+def shutil_which(cmd: str) -> str | None:
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        cand = os.path.join(p, cmd)
+        if os.path.isfile(cand) or os.path.isfile(cand + ".exe"):
+            return cand
+    return None
+
+
 def run_compile_check(output_dir: str = DEFAULT_OUTPUT_DIR) -> tuple[bool, str]:
     root = os.path.abspath(output_dir or DEFAULT_OUTPUT_DIR)
+    makefile = os.path.join(root, "Makefile")
+    make_cmd = "mingw32-make" if shutil_which("mingw32-make") else ("make" if shutil_which("make") else None)
+    if os.path.exists(makefile) and make_cmd:
+        proc = subprocess.run([make_cmd], cwd=root, capture_output=True, text=True, timeout=180)
+        out = (proc.stdout + "\n" + proc.stderr).strip()
+        if proc.returncode == 0:
+            return True, out or "Build succeeded."
+        return False, out or f"Exit {proc.returncode}"
+
     c_files = []
     for dirpath, _, filenames in os.walk(root):
         for fn in filenames:
@@ -941,7 +961,7 @@ def run_compile_check(output_dir: str = DEFAULT_OUTPUT_DIR) -> tuple[bool, str]:
     if c_files:
         compiler = "gcc" if shutil_which("gcc") else ("clang" if shutil_which("clang") else None)
         if not compiler:
-            return False, "No gcc/clang found in PATH for syntax check."
+            return False, "No gcc/clang/make found in PATH for syntax check."
         cmd = [compiler, "-fsyntax-only", "-Wall", "-Wextra", f"-I{os.path.join(root, 'include')}", *c_files[:20]]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         out = (proc.stdout + "\n" + proc.stderr).strip()
@@ -949,12 +969,158 @@ def run_compile_check(output_dir: str = DEFAULT_OUTPUT_DIR) -> tuple[bool, str]:
     return True, "No C/C++ source files found to syntax-check."
 
 
-def shutil_which(cmd: str) -> str | None:
-    for p in os.environ.get("PATH", "").split(os.pathsep):
-        cand = os.path.join(p, cmd)
-        if os.path.isfile(cand) or os.path.isfile(cand + ".exe"):
-            return cand
-    return None
+def parse_compiler_errors(compiler_output: str, root_dir: str) -> dict[str, list[str]]:
+    """Groups compiler and Makefile diagnostics by relative project file path."""
+    grouped: dict[str, list[str]] = {}
+    root_norm = os.path.abspath(root_dir).replace("\\", "/").rstrip("/").lower()
+    current_file: str | None = None
+    diag_re = re.compile(r"^\s*([A-Za-z]:[\\/][^:\r\n]+|[^:\r\n]+\.(?:c|h|cpp|hpp|cc)):\d+:\d+:")
+    make_re = re.compile(r"^\s*(Makefile|makefile|GNUmakefile):(\d+):\s*(.+)$")
+
+    lines = (compiler_output or "").splitlines()
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        m_make = make_re.match(stripped)
+        if m_make:
+            rel = "Makefile"
+            current_file = rel
+            ctx_window = "\n".join(lines[max(0, i - 4) : min(len(lines), i + 3)])
+            grouped.setdefault(rel, []).append(ctx_window)
+            continue
+
+        m = diag_re.match(stripped)
+        if m:
+            raw_path = m.group(1).replace("\\", "/")
+            abs_p = os.path.abspath(raw_path).replace("\\", "/").lower()
+            if abs_p.startswith(root_norm + "/"):
+                rel = abs_p[len(root_norm) + 1 :]
+            else:
+                rel = raw_path.lstrip("./")
+            current_file = rel
+            grouped.setdefault(current_file, []).append(stripped)
+        elif current_file and (line.startswith(" ") or stripped.startswith(("note:", "error:", "warning:", "|", "^", "~"))):
+            if len(grouped[current_file]) < 60:
+                grouped[current_file].append(line.rstrip())
+
+    if not grouped:
+        for obj_m in re.finditer(r"build/([A-Za-z0-9_-]+)\.o", compiler_output or ""):
+            src_guess = f"src/{obj_m.group(1)}.c"
+            if os.path.exists(os.path.join(root_dir, src_guess)):
+                grouped.setdefault(src_guess, []).append(compiler_output[-MAX_REPAIR_ERROR_CHARS:])
+    return grouped
+
+
+def _related_headers_for_file(root_dir: str, rel_path: str) -> list[str]:
+    if rel_path.lower() == "makefile":
+        return []
+    candidates = []
+    base = os.path.splitext(rel_path)[0]
+    stem = os.path.basename(base)
+    for c in (
+        f"{base}.h",
+        f"{base}.hpp",
+        f"include/{stem}.h",
+        f"include/{stem}.hpp",
+        "include/wal.h",
+        "include/kv.h",
+    ):
+        if c != rel_path and c not in candidates and os.path.exists(os.path.join(root_dir, c)):
+            candidates.append(c)
+    return candidates[:4]
+
+
+def repair_failed_builds(
+    goal: str,
+    tasks: list[dict] | None = None,
+    max_repairs: int = MAX_REPAIR_PASSES,
+    max_tokens: int = 4096,
+    api_url: str = API_URL,
+    model: str = MODEL,
+    reasoning_effort: str = "default",
+    output_dir: str = DEFAULT_OUTPUT_DIR,
+    abort_ctrl: AbortController | None = None,
+) -> bool:
+    """Autonomous compile-error feedback loop: compiles, diagnoses per-file errors, rewrites, repeats."""
+    root = os.path.abspath(output_dir or DEFAULT_OUTPUT_DIR)
+    contract_text = load_contract(goal=goal, output_dir=output_dir) or load_contract(output_dir=output_dir)
+    repair_system = (
+        "You are an expert C11/Windows systems debugger. Fix ONLY the build/compiler errors "
+        "and warnings in the target file while preserving public APIs and contract compatibility. "
+        "For Makefile on Windows mingw32-make, never use 'mkdir -p'; use Windows-safe directory creation. "
+        "Output ONLY the complete corrected file inside a single fenced code block."
+    )
+
+    for pass_num in range(1, max_repairs + 1):
+        if abort_ctrl and abort_ctrl.is_aborted:
+            log("Auto-repair aborted by user.", output_dir)
+            return False
+
+        ok, diag_out = run_compile_check(output_dir)
+        if ok:
+            log(f"[auto-repair] Build succeeded on pass {pass_num}.", output_dir)
+            return True
+
+        log(f"[auto-repair pass {pass_num}/{max_repairs}] Build failed; diagnosing errors...", output_dir)
+        grouped = parse_compiler_errors(diag_out, root)
+        if not grouped:
+            log("[auto-repair] Could not map compiler errors to project files; stopping repair loop.", output_dir)
+            return False
+
+        repaired_any = False
+        for rel_path, err_lines in grouped.items():
+            if abort_ctrl and abort_ctrl.is_aborted:
+                return False
+            full_path = os.path.join(root, rel_path)
+            if not os.path.exists(full_path):
+                continue
+            with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+                current_code = f.read()
+
+            hdr_ctx = build_context_blob(_related_headers_for_file(root, rel_path), contract_text, output_dir=output_dir)
+            err_blob = "\n".join(err_lines)[-MAX_REPAIR_ERROR_CHARS:]
+            user_prompt = (
+                f"Goal: {goal[:800]}\n"
+                f"Target file to fix: {rel_path}\n"
+                f"Compiler/Make diagnostics (treat warnings as errors):\n{err_blob}\n"
+                f"{hdr_ctx}\n"
+                f"--- Current {rel_path} ---\n{current_code[:9000]}\n"
+            )
+            try:
+                fixed_code, used_tokens = generate_file_with_length_escalation(
+                    repair_system,
+                    user_prompt,
+                    base_max_tokens=max_tokens,
+                    api_url=api_url,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    abort_ctrl=abort_ctrl,
+                    output_dir=output_dir,
+                )
+                with open(full_path, "w", encoding="utf-8") as f:
+                    f.write(fixed_code)
+                update_symbols_manifest(output_dir, rel_path)
+                repaired_any = True
+                log(f"[auto-repair] Patched {rel_path} ({len(fixed_code)}B, tokens={used_tokens})", output_dir)
+                if tasks is not None:
+                    for t in tasks:
+                        if t.get("path") == rel_path:
+                            t["status"] = "done"
+                    save_plan(goal, tasks, output_dir=output_dir)
+            except GenerationAborted:
+                return False
+            except Exception as e:
+                log(f"[auto-repair] Failed to patch {rel_path}: {e}", output_dir)
+
+        if not repaired_any:
+            log("[auto-repair] No files were patched; stopping repair loop.", output_dir)
+            return False
+
+    ok, final_diag = run_compile_check(output_dir)
+    if ok:
+        log("[auto-repair] Build succeeded after repair passes.", output_dir)
+        return True
+    log(f"[auto-repair] Build still failing after {max_repairs} passes:\n{final_diag[-1500:]}", output_dir)
+    return False
 
 
 def render_progress(tasks: list[dict]) -> str:
@@ -976,6 +1142,8 @@ def execute_tasks(
     output_dir: str = DEFAULT_OUTPUT_DIR,
     abort_ctrl: AbortController | None = None,
     halt_on_failure: bool = True,
+    auto_repair: bool = AUTO_REPAIR_ON_BUILD_FAIL,
+    max_repairs: int = MAX_REPAIR_PASSES,
 ) -> bool:
     paths = project_paths(output_dir)
     os.makedirs(paths["root"], exist_ok=True)
@@ -998,6 +1166,7 @@ def execute_tasks(
     )
     log(f"Output dir: {paths['root']} | Goal: {goal[:160]}", output_dir)
 
+    all_tasks_ok = True
     for i, task in enumerate(tasks, 1):
         if abort_ctrl and abort_ctrl.is_aborted:
             log("Aborted by user.", output_dir)
@@ -1046,12 +1215,27 @@ def execute_tasks(
             return False
         except Exception as e:
             task["status"] = "failed"
+            all_tasks_ok = False
             save_plan(goal, tasks, output_dir=output_dir)
             log(f"{render_progress(tasks)} FAIL {rel_path}: {e}", output_dir)
             if halt_on_failure:
                 log("Halting queue to preserve cross-file coherence. Fix/retry this file before continuing.", output_dir)
                 return False
-    return True
+
+    if auto_repair and not (abort_ctrl and abort_ctrl.is_aborted):
+        repaired_ok = repair_failed_builds(
+            goal=goal,
+            tasks=tasks,
+            max_repairs=max_repairs,
+            max_tokens=max_tokens,
+            api_url=api_url,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            output_dir=output_dir,
+            abort_ctrl=abort_ctrl,
+        )
+        return all_tasks_ok and repaired_ok
+    return all_tasks_ok
 
 
 def main() -> None:
@@ -1061,9 +1245,12 @@ def main() -> None:
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, help="Target output directory.")
     parser.add_argument("--resume", action="store_true", help="Resume existing auto_plan.json.")
     parser.add_argument("--plan-only", action="store_true", help="Generate auto_plan.json and exit.")
+    parser.add_argument("--repair-only", action="store_true", help="Run compile-and-repair loop on existing output-dir.")
     parser.add_argument("--rebuild-contract", action="store_true", help="Force regenerate BUILD_CONTRACT.md.")
     parser.add_argument("--continue-on-error", action="store_true", help="Do not halt queue on file failure.")
     parser.add_argument("--no-auto-restart", action="store_true", help="Disable auto-restarting Extensa on OOM.")
+    parser.add_argument("--no-auto-repair", action="store_true", help="Disable autonomous compile-error repair.")
+    parser.add_argument("--max-repairs", type=int, default=MAX_REPAIR_PASSES)
     parser.add_argument("--max-tasks", type=int, default=12)
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument(
@@ -1077,6 +1264,20 @@ def main() -> None:
         AUTO_RESTART_ON_OOM = False
 
     abort_ctrl = AbortController()
+
+    if args.repair_only:
+        goal, tasks = load_plan(args.output_dir)
+        ok = repair_failed_builds(
+            goal=goal or "Fix C11 build errors.",
+            tasks=tasks,
+            max_repairs=args.max_repairs,
+            max_tokens=args.max_tokens,
+            reasoning_effort=args.reasoning_effort,
+            output_dir=args.output_dir,
+            abort_ctrl=abort_ctrl,
+        )
+        log(f"Repair finished ({'OK' if ok else 'FAILED'})", args.output_dir)
+        return
 
     if args.resume and os.path.exists(project_paths(args.output_dir)["plan"]):
         goal, tasks = load_plan(args.output_dir)
@@ -1122,6 +1323,8 @@ def main() -> None:
         output_dir=args.output_dir,
         abort_ctrl=abort_ctrl,
         halt_on_failure=not args.continue_on_error,
+        auto_repair=not args.no_auto_repair,
+        max_repairs=args.max_repairs,
     )
     log(f"Finished ({'OK' if ok else 'STOPPED'}) {render_progress(tasks)}", args.output_dir)
 
