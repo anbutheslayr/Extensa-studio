@@ -1,30 +1,56 @@
+"""Extensa Overnight Builder - engine + CLI.
+
+Layout
+  common.py      AbortController (race-free), exception types
+  server_ctl.py  server discovery / clean restart / health polling
+  toolchains.py  language detection, build runners, diagnostics, symbol extraction
+  auto_build.py  (this file) planning, generation, repair loop, CLI
+  auto_build_gui.py  thin Tkinter front-end over execute_tasks()/repair_failed_builds()
+
+All behaviour is configured through BuildConfig and passed explicitly; nothing mutates module
+globals, so the GUI (worker thread) and CLI share exactly the same code path.
+"""
+from __future__ import annotations
+
 import argparse
+import copy
 import hashlib
+import http.client
 import json
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
+from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Callable
 
+import toolchains as tcs
+from common import (
+    AbortController,
+    GenerationAborted,
+    LengthTruncatedError,
+    ServerOOMError,
+    ServerUnavailableError,
+)
+from server_ctl import (
+    ServerConfig,
+    ServerController,
+    is_connection_text,
+    is_oom_text,
+    port_from_url,
+)
+
+# ----------------------------------------------------------------------------- defaults
 API_URL = "http://127.0.0.1:8087/v1/chat/completions"
 MODEL = "qwen4-35b-a3b"
 DEFAULT_OUTPUT_DIR = "."
 
-EXTENSA_DIR = os.environ.get("EXTENSA_DIR", r"D:\extensa")
-EXTENSA_START_BAT = os.environ.get("EXTENSA_START_BAT", os.path.join(EXTENSA_DIR, "start.bat"))
-AUTO_RESTART_ON_OOM = True
-MAX_SERVER_RESTARTS = 3
-SERVER_READY_TIMEOUT_SEC = 180
-SERVER_RESTART_COOLDOWN_SEC = 20
-
-AUTO_REPAIR_ON_BUILD_FAIL = True
 MAX_REPAIR_PASSES = 3
 MAX_REPAIR_ERROR_CHARS = 3500
+MAX_REPAIR_FILES_PER_PASS = 5
 
 PLAN_FILENAME = "auto_plan.json"
 CONTRACT_FILENAME = "BUILD_CONTRACT.md"
@@ -34,78 +60,120 @@ LOG_FILENAME = "overnight.log"
 
 MAX_CONTEXT_CHARS_TOTAL = 14000
 MAX_CONTEXT_CHARS_PER_FILE = 4000
-MIN_OUTPUT_CHARS = 24
-REQUEST_GAP_SECONDS = 1.0
+MIN_OUTPUT_CHARS = 8
 PLAN_MAX_TOKENS = 2560
 LENGTH_RETRY_STEP = 1536
 LENGTH_RETRY_ATTEMPTS = 3
 MAX_TOKEN_CEILING = 32768
+OOM_TOKEN_FLOOR = 1024
+OOM_TOKEN_SHRINK = 0.75
 
-_SERVER_RESTART_LOCK = threading.Lock()
-_SERVER_RESTART_COUNT = 0
-_LAST_SERVER_RESTART_TS = 0.0
-
-OOM_ERROR_MARKERS = (
-    "replicate_embed",
-    "cudahostalloc",
-    "engine state recovery reset failed",
-    "online_spec_reset",
-    "out of memory",
-)
+_FILE_LOCK = threading.RLock()
 
 
-class AbortController:
-    """Thread-safe cancellation handle that can close an in-flight HTTP response."""
+# ----------------------------------------------------------------------------- config / context
+@dataclass
+class BuildConfig:
+    output_dir: str = DEFAULT_OUTPUT_DIR
+    api_url: str = API_URL
+    model: str = MODEL
+    reasoning_effort: str = "default"
+    max_tokens: int = 4096
+    max_tasks: int = 12
+    max_repairs: int = MAX_REPAIR_PASSES
+    language: str = ""            # "" = auto-detect (manifest > extensions > goal text)
+    build_cmd: str = ""           # "" = toolchain default; otherwise a shell command string
+    auto_repair: bool = True
+    halt_on_failure: bool = True
+    # server lifecycle
+    auto_restart: bool = True
+    server_start: str = ""
+    server_kill_image: str = ""
+    server_dry_run: bool = False
+    max_server_restarts: int = 3
+    server_ready_timeout: int = 180
+    server_cooldown: int = 20
+    server_backoff_base: float = 8.0
+    # transport / resilience
+    oom_max_retries: int = 3
+    stream_retries: int = 2
+    http_retries: int = 4
+    connect_timeout: float = 15.0
+    read_timeout: float = 900.0
+    request_gap: float = 1.0
 
-    def __init__(self) -> None:
-        self.stop_event = threading.Event()
-        self._lock = threading.Lock()
-        self._active_resp = None
+    def server_config(self) -> ServerConfig:
+        return ServerConfig(
+            api_url=self.api_url,
+            auto_restart=self.auto_restart,
+            start_cmd=self.server_start,
+            kill_image=self.server_kill_image,
+            max_restarts=self.max_server_restarts,
+            ready_timeout=self.server_ready_timeout,
+            cooldown=self.server_cooldown,
+            dry_run=self.server_dry_run,
+            backoff_base=self.server_backoff_base,
+        )
 
-    def reset(self) -> None:
-        self.stop_event.clear()
-        with self._lock:
-            self._active_resp = None
 
-    def set_response(self, resp) -> None:
-        with self._lock:
-            self._active_resp = resp
+@dataclass
+class Callbacks:
+    """All optional. Called from the worker thread; GUI must marshal to its own thread (it uses a queue)."""
+    log: Callable[[str], None] | None = None
+    status: Callable[[str], None] | None = None
+    thought: Callable[[str], None] | None = None
+    chunk: Callable[[int, float, int], None] | None = None          # chars, elapsed, max_tokens
+    retry: Callable[[int, int, int, int], None] | None = None       # attempt, total, old_tokens, new_tokens
+    tasks: Callable[[list[dict]], None] | None = None               # deep-copied snapshot
+    toolchain: Callable[[str, str], None] | None = None             # name, banner
+    new_file: Callable[[str], None] | None = None                   # called when a new file starts generating
 
-    def clear_response(self, resp=None) -> None:
-        with self._lock:
-            if resp is None or self._active_resp is resp:
-                self._active_resp = None
 
-    def abort(self) -> None:
-        self.stop_event.set()
-        with self._lock:
-            resp = self._active_resp
-            self._active_resp = None
-        if resp is not None:
-            try:
-                fp = getattr(resp, "fp", None)
-                if fp is not None:
-                    fp.close()
-            except Exception:
-                pass
-            try:
-                resp.close()
-            except Exception:
-                pass
+class RunContext:
+    def __init__(
+        self,
+        cfg: BuildConfig,
+        abort: AbortController | None = None,
+        cb: Callbacks | None = None,
+        server: ServerController | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.abort = abort or AbortController()
+        self.cb = cb or Callbacks()
+        self.server = server or ServerController(cfg.server_config(), log=self.log)
+        self._log_lock = threading.Lock()
 
     @property
-    def is_aborted(self) -> bool:
-        return self.stop_event.is_set()
+    def root(self) -> str:
+        return os.path.abspath(self.cfg.output_dir or DEFAULT_OUTPUT_DIR)
+
+    def log(self, msg: str) -> None:
+        line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+        with self._log_lock:
+            try:
+                os.makedirs(self.root, exist_ok=True)
+                with open(project_paths(self.root)["log"], "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except OSError:
+                pass
+            if self.cb.log:
+                self.cb.log(line)
+            else:
+                try:
+                    print(line, flush=True)
+                except Exception:
+                    pass
+
+    def status(self, msg: str) -> None:
+        if self.cb.status:
+            self.cb.status(msg)
+
+    def tasks_changed(self, tasks: list[dict]) -> None:
+        if self.cb.tasks:
+            self.cb.tasks(copy.deepcopy(tasks))
 
 
-class GenerationAborted(Exception):
-    pass
-
-
-class LengthTruncatedError(Exception):
-    pass
-
-
+# ----------------------------------------------------------------------------- paths / persistence
 def project_paths(output_dir: str = DEFAULT_OUTPUT_DIR) -> dict[str, str]:
     root = os.path.abspath(output_dir or DEFAULT_OUTPUT_DIR)
     return {
@@ -118,121 +186,86 @@ def project_paths(output_dir: str = DEFAULT_OUTPUT_DIR) -> dict[str, str]:
     }
 
 
-def log(msg: str, output_dir: str = DEFAULT_OUTPUT_DIR) -> None:
+def _atomic_write_json(path: str, data) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def save_plan(goal: str, tasks: list[dict], output_dir: str = DEFAULT_OUTPUT_DIR, meta: dict | None = None) -> None:
     paths = project_paths(output_dir)
-    os.makedirs(paths["root"], exist_ok=True)
-    line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
-    print(line, flush=True)
-    with open(paths["log"], "a", encoding="utf-8") as f:
-        f.write(line + "\n")
-
-
-def _is_oom_or_recovery_error(text: str) -> bool:
-    low = (text or "").lower()
-    return any(marker in low for marker in OOM_ERROR_MARKERS)
-
-
-def _models_url_from_chat_url(api_url: str) -> str:
-    idx = api_url.find("/v1/")
-    if idx != -1:
-        return api_url[:idx] + "/v1/models"
-    return api_url.rstrip("/") + "/models"
-
-
-def _wait_for_server_ready(api_url: str, abort_ctrl: AbortController | None, output_dir: str) -> bool:
-    models_url = _models_url_from_chat_url(api_url)
-    deadline = time.time() + SERVER_READY_TIMEOUT_SEC
-    while time.time() < deadline:
-        if abort_ctrl and abort_ctrl.is_aborted:
-            raise GenerationAborted("Generation aborted by user.")
-        try:
-            req = urllib.request.Request(models_url, method="GET")
-            with urllib.request.urlopen(req, timeout=5) as r:
-                if r.status == 200:
-                    log("Extensa server is back online and ready.", output_dir)
-                    return True
-        except Exception:
-            pass
-        time.sleep(3)
-    log(f"Timed out waiting {SERVER_READY_TIMEOUT_SEC}s for Extensa server reload.", output_dir)
-    return False
-
-
-def restart_extensa_server(
-    api_url: str = API_URL,
-    abort_ctrl: AbortController | None = None,
-    output_dir: str = DEFAULT_OUTPUT_DIR,
-    reason: str = "",
-) -> bool:
-    global _SERVER_RESTART_COUNT, _LAST_SERVER_RESTART_TS
-    if not AUTO_RESTART_ON_OOM:
-        return False
-
-    with _SERVER_RESTART_LOCK:
-        if abort_ctrl and abort_ctrl.is_aborted:
-            raise GenerationAborted("Generation aborted by user.")
-        if _SERVER_RESTART_COUNT >= MAX_SERVER_RESTARTS:
-            log(f"Server auto-restart limit ({MAX_SERVER_RESTARTS}) reached.", output_dir)
-            return False
-        now = time.time()
-        if now - _LAST_SERVER_RESTART_TS < SERVER_RESTART_COOLDOWN_SEC:
-            wait_left = SERVER_RESTART_COOLDOWN_SEC - (now - _LAST_SERVER_RESTART_TS)
-            log(f"Server restart cooldown active; waiting {wait_left:.1f}s...", output_dir)
-            time.sleep(wait_left)
-
-        _SERVER_RESTART_COUNT += 1
-        _LAST_SERVER_RESTART_TS = time.time()
-        log(
-            f"[server-restart {_SERVER_RESTART_COUNT}/{MAX_SERVER_RESTARTS}] "
-            f"Triggering Extensa reload due to: {reason[:160]}",
-            output_dir,
-        )
-
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/IM", "extensa.exe"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-        except Exception as e:
-            log(f"Warning: taskkill extensa.exe failed: {e}", output_dir)
-
-        time.sleep(3)
-
-        if os.path.exists(EXTENSA_START_BAT):
+    with _FILE_LOCK:
+        old_meta = {}
+        if meta is None and os.path.exists(paths["plan"]):
             try:
-                creation_flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-                subprocess.Popen(
-                    ["cmd.exe", "/c", EXTENSA_START_BAT],
-                    cwd=EXTENSA_DIR if os.path.isdir(EXTENSA_DIR) else None,
-                    creationflags=creation_flags,
-                )
-                log(f"Launched {EXTENSA_START_BAT}; waiting for model reload...", output_dir)
-            except Exception as e:
-                log(f"Warning: failed to launch {EXTENSA_START_BAT}: {e}", output_dir)
-        else:
-            log(
-                f"Note: {EXTENSA_START_BAT} not found; polling {api_url} in case loop restarts on its own.",
-                output_dir,
-            )
-
-        return _wait_for_server_ready(api_url, abort_ctrl, output_dir)
+                with open(paths["plan"], "r", encoding="utf-8") as f:
+                    old_meta = json.load(f).get("meta", {})
+            except Exception:
+                old_meta = {}
+        _atomic_write_json(paths["plan"], {"goal": goal, "tasks": tasks, "meta": meta if meta is not None else old_meta})
 
 
+def load_plan(output_dir: str = DEFAULT_OUTPUT_DIR) -> tuple[str, list[dict]]:
+    goal, tasks, _ = load_plan_full(output_dir)
+    return goal, tasks
+
+
+def load_plan_full(output_dir: str = DEFAULT_OUTPUT_DIR) -> tuple[str, list[dict], dict]:
+    paths = project_paths(output_dir)
+    if not os.path.exists(paths["plan"]):
+        return "", [], {}
+    with _FILE_LOCK, open(paths["plan"], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    tasks = data.get("tasks", [])
+    for t in tasks:  # crash residue: a task left "building" never finished
+        if t.get("status") == "building":
+            t["status"] = "pending"
+    return data.get("goal", ""), tasks, data.get("meta", {})
+
+
+def reconcile_tasks(root: str, tasks: list[dict], build_ok: bool | None = None) -> int:
+    """Makes task states agree with the disk. Returns number of changes.
+
+    * 'done' but file missing/empty -> 'pending'
+    * after a PASSING build, every existing planned file is 'done' (repairs may have touched any of them)
+    """
+    changed = 0
+    for t in tasks:
+        full = os.path.join(root, t["path"])
+        exists = os.path.isfile(full) and os.path.getsize(full) >= MIN_OUTPUT_CHARS
+        old = t.get("status", "pending")
+        new = old
+        if old == "done" and not exists:
+            new = "pending"
+        elif old == "building":
+            new = "done" if (exists and build_ok) else "pending"
+        elif build_ok and exists and old in ("pending", "failed"):
+            new = "done"
+        if new != old:
+            t["status"] = new
+            changed += 1
+    return changed
+
+
+# ----------------------------------------------------------------------------- text helpers
 def strip_thinking(text: str) -> str:
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    if "<think>" in text and "</think>" not in text:  # truncated reasoning: drop it
+        text = text.split("<think>", 1)[0]
+    return text.strip()
 
 
 def extract_code(text: str) -> tuple[str, bool]:
     """Returns (code, had_closed_fence)."""
     cleaned = strip_thinking(text)
-    blocks = re.findall(r"```[a-zA-Z0-9_+-]*\n(.*?)```", cleaned, flags=re.DOTALL)
+    blocks = re.findall(r"```[a-zA-Z0-9_+#.-]*[ \t]*\r?\n(.*?)```", cleaned, flags=re.DOTALL)
     if blocks:
-        return max(blocks, key=len).strip() + "\n", True
-    open_fence = re.search(r"```[a-zA-Z0-9_+-]*\r?\n(.*)$", cleaned, flags=re.DOTALL)
+        return max(blocks, key=len).strip("\r\n") + "\n", True
+    open_fence = re.search(r"```[a-zA-Z0-9_+#.-]*[ \t]*\r?\n(.*)$", cleaned, flags=re.DOTALL)
     if open_fence:
-        return open_fence.group(1).strip() + "\n", False
+        return open_fence.group(1).rstrip() + "\n", False
     if cleaned.strip():
         return cleaned.strip() + "\n", False
     return "", False
@@ -246,7 +279,6 @@ def extract_json_array(text: str) -> list:
     if start == -1:
         raise ValueError("Planner did not return a JSON array.")
     snippet = raw[start:]
-
     end = snippet.rfind("]")
     if end != -1:
         try:
@@ -255,10 +287,8 @@ def extract_json_array(text: str) -> list:
                 return data
         except json.JSONDecodeError:
             pass
-
-    objs = re.findall(r"\{[^{}]*?\}", snippet, flags=re.DOTALL)
     recovered = []
-    for o in objs:
+    for o in re.findall(r"\{[^{}]*?\}", snippet, flags=re.DOTALL):
         try:
             obj = json.loads(o)
             if isinstance(obj, dict) and "path" in obj:
@@ -270,160 +300,194 @@ def extract_json_array(text: str) -> list:
     raise ValueError("Planner returned invalid/truncated JSON.")
 
 
-def _build_payload(
-    model: str,
-    messages: list[dict],
-    temperature: float,
-    max_tokens: int,
-    stream: bool,
-    reasoning_effort: str = "default",
-) -> dict:
+def write_text(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:  # LF always: Makefiles/shell hate CRLF
+        f.write(text)
+
+
+# ----------------------------------------------------------------------------- HTTP streaming
+class StreamInterrupted(RuntimeError):
+    """Connection died mid-stream (server crash, reset, truncated SSE)."""
+
+
+class FatalHTTPError(RuntimeError):
+    """Non-retryable HTTP error (400/401/404/422...). Retrying or escalating tokens cannot help."""
+
+
+class ChatStream:
+    """Owns the connection+response. ONLY the reader thread closes it (see common.py)."""
+
+    def __init__(self, ctx: RunContext, conn: http.client.HTTPConnection, resp: http.client.HTTPResponse) -> None:
+        self.ctx, self.conn, self.resp = ctx, conn, resp
+
+    def readline(self) -> bytes:
+        try:
+            return self.resp.readline()
+        except (AttributeError, ValueError, OSError, http.client.HTTPException) as e:
+            if self.ctx.abort.is_aborted:
+                raise GenerationAborted("Generation aborted by user.") from e
+            raise StreamInterrupted(f"Stream read interrupted: {e}") from e
+
+    def close(self) -> None:
+        for obj in (self.resp, self.conn):
+            try:
+                obj.close()
+            except Exception:
+                pass
+        self.ctx.abort.detach(self.conn)
+
+
+def _classify_http_error(code: int, body: str) -> str:
+    if is_oom_text(body):
+        return "oom"
+    if code in (429, 500, 502, 503, 504):
+        return "transient"
+    return "fatal"
+
+
+def open_chat(ctx: RunContext, payload: dict) -> ChatStream:
+    """Opens a streaming chat request. Handles transient HTTP/connection failures with bounded retries.
+
+    OOM responses raise ServerOOMError immediately - recovery (backoff/restart, SHRINKING tokens)
+    is chat_complete()'s job; it must never be 'fixed' by asking for more tokens.
+    """
+    cfg = ctx.cfg
+    u = urllib.parse.urlparse(cfg.api_url)
+    host, port = u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80)
+    path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+    body = json.dumps(payload).encode("utf-8")
+    last: Exception | None = None
+
+    for attempt in range(1, cfg.http_retries + 1):
+        ctx.abort.raise_if_aborted()
+        conn = None
+        try:
+            if attempt == 1 and cfg.request_gap > 0:
+                ctx.abort.sleep(cfg.request_gap)
+            cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+            conn = cls(host, port, timeout=cfg.connect_timeout)
+            ctx.abort.attach(conn)
+            conn.connect()
+            if conn.sock is not None:
+                conn.sock.settimeout(cfg.read_timeout)
+            conn.request("POST", path, body=body, headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+            resp = conn.getresponse()
+            ctx.abort.raise_if_aborted()
+            if resp.status == 200:
+                return ChatStream(ctx, conn, resp)
+            try:
+                err_body = resp.read(2000).decode("utf-8", "replace").strip()
+            except Exception:
+                err_body = ""
+            resp.close()
+            conn.close()
+            ctx.abort.detach(conn)
+            msg = f"HTTP {resp.status}: {resp.reason}" + (f" | {err_body[:300]}" if err_body else "")
+            kind = _classify_http_error(resp.status, err_body)
+            if kind == "oom":
+                raise ServerOOMError(msg)
+            last = RuntimeError(msg)
+            if kind == "fatal":
+                raise FatalHTTPError(msg)
+        except GenerationAborted:
+            _quiet_close(conn, ctx)
+            raise
+        except (ServerOOMError, FatalHTTPError):
+            _quiet_close(conn, ctx)
+            raise
+        except (OSError, http.client.HTTPException, AttributeError, ValueError) as e:
+            _quiet_close(conn, ctx)
+            if ctx.abort.is_aborted:
+                raise GenerationAborted("Generation aborted by user.") from e
+            last = e
+            if is_oom_text(str(e)):
+                raise ServerOOMError(str(e)) from e
+            if is_connection_text(str(e)) or isinstance(e, (ConnectionError, TimeoutError)):
+                ctx.log(f"  [connect {attempt}/{cfg.http_retries}] {e}; waiting for server health...")
+                if not ctx.server.wait_ready(ctx.abort, timeout=min(15 * attempt, cfg.server_ready_timeout), quiet=True) and attempt == cfg.http_retries:
+                    raise ServerUnavailableError(f"Server unreachable at {cfg.api_url}: {e}") from e
+                continue
+
+        if attempt == cfg.http_retries:
+            break
+        delay = min(30, attempt * 6)
+        ctx.log(f"  [retry {attempt}/{cfg.http_retries}] {last} (sleep {delay}s)")
+        ctx.abort.sleep(delay)
+    raise RuntimeError(f"Request failed: {last}")
+
+
+def _quiet_close(conn, ctx: RunContext) -> None:
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        ctx.abort.detach(conn)
+
+
+def build_payload(cfg: BuildConfig, messages: list[dict], temperature: float, max_tokens: int) -> dict:
     payload = {
-        "model": model,
+        "model": cfg.model,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max(256, min(MAX_TOKEN_CEILING, int(max_tokens))),
-        "stream": stream,
+        "stream": True,
     }
-    if reasoning_effort and reasoning_effort != "default":
-        payload["reasoning_effort"] = reasoning_effort
+    if cfg.reasoning_effort and cfg.reasoning_effort != "default":
+        payload["reasoning_effort"] = cfg.reasoning_effort
     return payload
 
 
-def open_chat(
-    payload: dict,
-    api_url: str = API_URL,
-    retries: int = 4,
-    abort_ctrl: AbortController | None = None,
-    output_dir: str = DEFAULT_OUTPUT_DIR,
-):
-    data = json.dumps(payload).encode("utf-8")
-    last_err = None
-    for attempt in range(1, retries + 1):
-        if abort_ctrl and abort_ctrl.is_aborted:
-            raise GenerationAborted("Generation aborted by user.")
-        try:
-            if attempt == 1 and REQUEST_GAP_SECONDS > 0:
-                time.sleep(REQUEST_GAP_SECONDS)
-            req = urllib.request.Request(
-                api_url,
-                data=data,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            resp = urllib.request.urlopen(req, timeout=600)
-            if resp is None:
-                raise RuntimeError("Server returned a None response object.")
-            if abort_ctrl:
-                abort_ctrl.set_response(resp)
-            return resp
-        except urllib.error.HTTPError as e:
-            if abort_ctrl and abort_ctrl.is_aborted:
-                raise GenerationAborted("Generation aborted by user.")
-            body_snippet = ""
-            try:
-                body_snippet = e.read().decode("utf-8", errors="replace").strip()[:300]
-            except Exception:
-                pass
-            err_msg = f"HTTP {e.code}: {e.reason}" + (f" | {body_snippet}" if body_snippet else "")
-            last_err = RuntimeError(err_msg)
-
-            if _is_oom_or_recovery_error(err_msg):
-                restarted = restart_extensa_server(
-                    api_url=api_url,
-                    abort_ctrl=abort_ctrl,
-                    output_dir=output_dir,
-                    reason=err_msg,
-                )
-                if restarted and attempt < retries:
-                    continue
-
-            if attempt == retries:
-                raise last_err
-            delay = min(30, attempt * 6) if e.code in (429, 500, 502, 503, 504) else 6
-            log(f"  [retry {attempt}/{retries}] {last_err} (sleep {delay}s)", output_dir)
-            time.sleep(delay)
-        except Exception as e:
-            if abort_ctrl and abort_ctrl.is_aborted:
-                raise GenerationAborted("Generation aborted by user.")
-            last_err = e
-            if _is_oom_or_recovery_error(str(e)):
-                restarted = restart_extensa_server(
-                    api_url=api_url,
-                    abort_ctrl=abort_ctrl,
-                    output_dir=output_dir,
-                    reason=str(e),
-                )
-                if restarted and attempt < retries:
-                    continue
-            if attempt == retries:
-                raise
-            delay = min(30, attempt * 6)
-            log(f"  [retry {attempt}/{retries}] {e} (sleep {delay}s)", output_dir)
-            time.sleep(delay)
-    raise RuntimeError(f"Request failed: {last_err}")
-
-
-def _consume_stream(
-    resp,
-    on_chunk=None,
-    on_thought=None,
+def consume_stream(
+    ctx: RunContext,
+    stream: ChatStream,
+    on_chunk: Callable[[int, float], None] | None = None,
+    on_thought: Callable[[str], None] | None = None,
     print_progress: bool = False,
-    abort_ctrl: AbortController | None = None,
 ) -> tuple[str, str]:
-    """Returns (content, finish_reason)."""
-    if resp is None:
-        raise GenerationAborted("Empty HTTP response.")
-
-    chunks, total_chars = [], 0
+    """Returns (content, finish_reason). finish_reason == 'interrupted' if the stream ended without a terminator."""
+    chunks: list[str] = []
+    total_chars = 0
     finish_reason = ""
-    in_think = False
-    think_buf = ""
+    saw_done = False
+    in_think, think_buf = False, ""
     t0 = time.time()
-
     try:
         while True:
-            if abort_ctrl and abort_ctrl.is_aborted:
-                raise GenerationAborted("Generation aborted by user.")
-            try:
-                raw_line = resp.readline()
-            except (AttributeError, ValueError, OSError) as e:
-                if abort_ctrl and abort_ctrl.is_aborted:
-                    raise GenerationAborted("Generation aborted by user.") from e
-                raise RuntimeError(f"Stream read interrupted: {e}") from e
+            ctx.abort.raise_if_aborted()
+            raw_line = stream.readline()
             if not raw_line:
                 break
-
             line = raw_line.decode("utf-8", errors="ignore").strip()
-            if not line.startswith("data: "):
+            if not line.startswith("data:"):
                 continue
-            data_str = line[6:]
+            data_str = line[5:].strip()
             if data_str == "[DONE]":
+                saw_done = True
                 break
             try:
                 evt = json.loads(data_str)
             except json.JSONDecodeError:
                 continue
+            if isinstance(evt, dict) and evt.get("error"):
+                err = json.dumps(evt["error"]) if not isinstance(evt["error"], str) else evt["error"]
+                if is_oom_text(err):
+                    raise ServerOOMError(f"stream error: {err[:300]}")
+                raise StreamInterrupted(f"stream error: {err[:300]}")
             choices = evt.get("choices") or []
             if not choices:
                 continue
             choice = choices[0]
             if choice.get("finish_reason"):
                 finish_reason = str(choice["finish_reason"])
-            delta = choice.get("delta", {})
-
-            reasoning = (
-                delta.get("reasoning_content")
-                or delta.get("reasoning")
-                or delta.get("thought")
-                or ""
-            )
+            delta = choice.get("delta") or {}
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thought") or ""
             if isinstance(reasoning, (dict, list)):
                 reasoning = json.dumps(reasoning)
             if reasoning and on_thought:
                 on_thought(reasoning)
-
-            piece = delta.get("content", "")
+            piece = delta.get("content") or ""
             if piece:
                 chunks.append(piece)
                 total_chars += len(piece)
@@ -432,7 +496,6 @@ def _consume_stream(
                     on_chunk(total_chars, elapsed)
                 elif print_progress:
                     print(f"\r    streaming {total_chars} chars ({elapsed:.1f}s)", end="", flush=True)
-
                 if on_thought:
                     think_buf += piece
                     while True:
@@ -441,8 +504,7 @@ def _consume_stream(
                             if idx == -1:
                                 think_buf = think_buf[-8:]
                                 break
-                            think_buf = think_buf[idx + 7 :]
-                            in_think = True
+                            think_buf, in_think = think_buf[idx + 7:], True
                         else:
                             end_idx = think_buf.find("</think>")
                             if end_idx == -1:
@@ -451,23 +513,112 @@ def _consume_stream(
                                     think_buf = think_buf[-8:]
                                 break
                             on_thought(think_buf[:end_idx])
-                            think_buf = think_buf[end_idx + 8 :]
-                            in_think = False
+                            think_buf, in_think = think_buf[end_idx + 8:], False
     finally:
-        if abort_ctrl:
-            abort_ctrl.clear_response(resp)
-        try:
-            resp.close()
-        except Exception:
-            pass
+        stream.close()  # reader thread is the only closer
 
+    # abort shutdown() makes readline() return b'' (EOF) - must not look like a clean finish
+    ctx.abort.raise_if_aborted()
     if in_think and on_thought and think_buf:
         on_thought(think_buf)
-    if print_progress:
+    if print_progress and not on_chunk:
         print()
+    if not finish_reason and not saw_done:
+        finish_reason = "interrupted"
     return "".join(chunks), finish_reason
 
 
+def chat_complete(
+    ctx: RunContext,
+    messages: list[dict],
+    temperature: float,
+    max_tokens: int,
+    on_chunk: Callable[[int, float], None] | None = None,
+    on_thought: Callable[[str], None] | None = None,
+    print_progress: bool = False,
+) -> tuple[str, str, int]:
+    """One logical completion with resilience. Returns (content, finish_reason, max_tokens_used).
+
+    Policy:
+      * OOM / recovery failures (HTTP 500/503 or SSE error): backoff or restart, then retry with FEWER
+        tokens (x0.75, floor 1024). After cfg.oom_max_retries raise ServerOOMError with diagnostics.
+      * Mid-stream disconnects: wait for health, retry with the SAME tokens (cfg.stream_retries times).
+      * Token escalation happens elsewhere and ONLY for finish_reason == 'length'.
+    """
+    cfg = ctx.cfg
+    tokens = max(256, min(MAX_TOKEN_CEILING, int(max_tokens)))
+    oom_fails = 0
+    interrupts = 0
+    while True:
+        ctx.abort.raise_if_aborted()
+        payload = build_payload(cfg, messages, temperature, tokens)
+        try:
+            stream = open_chat(ctx, payload)
+            raw, finish = consume_stream(ctx, stream, on_chunk=on_chunk, on_thought=on_thought, print_progress=print_progress)
+        except ServerOOMError as e:
+            oom_fails += 1
+            ctx.log(f"  [oom {oom_fails}/{cfg.oom_max_retries}] {str(e)[:200]}")
+            if oom_fails > cfg.oom_max_retries:
+                raise ServerOOMError(
+                    f"Server stayed out of memory after {cfg.oom_max_retries} recoveries. Last error: {str(e)[:200]}\n"
+                    f"Diagnostics: {ctx.server.diagnostics()}\n"
+                    "Actions: close other GPU/RAM consumers (host RAM ~11 GiB free is tight for pinning), lower the server's "
+                    "max_ctx / KV size, or lower 'Base Tokens'. The builder did NOT escalate max_tokens."
+                ) from e
+            _recover_server(ctx, str(e), oom_fails)
+            new_tokens = max(OOM_TOKEN_FLOOR, int(tokens * OOM_TOKEN_SHRINK))
+            if new_tokens < tokens:
+                ctx.log(f"  [oom] reducing max_tokens {tokens} -> {new_tokens} for the retry")
+                tokens = new_tokens
+            continue
+        except StreamInterrupted as e:
+            interrupts += 1
+            ctx.log(f"  [stream {interrupts}/{cfg.stream_retries}] {e}")
+            if interrupts > cfg.stream_retries:
+                raise ServerUnavailableError(f"Stream kept dropping: {e}") from e
+            if not ctx.server.wait_ready(ctx.abort, timeout=min(120, cfg.server_ready_timeout), quiet=True):
+                raise ServerUnavailableError(f"Server unhealthy after stream drop: {e}") from e
+            continue
+        if finish == "interrupted" and interrupts < cfg.stream_retries and len(strip_thinking(raw)) < 40:
+            interrupts += 1
+            ctx.log(f"  [stream {interrupts}/{cfg.stream_retries}] stream ended without terminator; retrying")
+            continue
+        return raw, finish, int(payload["max_tokens"])
+
+
+def _recover_server(ctx: RunContext, reason: str, attempt: int) -> None:
+    """OOM recovery: restart if allowed and possible, otherwise exponential backoff + health wait."""
+    cfg = ctx.cfg
+    restarted = False
+    low = reason.lower()
+    needs_restart = "recovery reset failed" in low or "online_spec_reset" in low or attempt >= 2
+    if cfg.auto_restart and needs_restart:
+        res = ctx.server.restart(reason, ctx.abort)
+        ctx.log(f"  [server-restart] {'OK' if res.ok else 'not done'}: {res.message}")
+        restarted = res.ok
+    if not restarted:
+        ctx.server.backoff_wait(attempt, ctx.abort)
+        if not ctx.server.wait_ready(ctx.abort, timeout=min(120, cfg.server_ready_timeout), quiet=True):
+            ctx.log("  [oom] server not healthy yet; the next attempt will wait/restart again")
+
+
+# ----------------------------------------------------------------------------- toolchain helpers
+def resolve_toolchain(ctx: RunContext, goal: str = "") -> str:
+    _, _, meta = load_plan_full(ctx.root) if os.path.exists(project_paths(ctx.root)["plan"]) else ("", [], {})
+    override = ctx.cfg.language or meta.get("toolchain_override", "")
+    return tcs.detect_toolchain(ctx.root, override=override or None, goal=goal)
+
+
+def language_brief(name: str, build_cmd: str = "") -> str:
+    tc = tcs.TOOLCHAINS[name]
+    cmd = build_cmd or "the toolchain default (" + tc.description + ")"
+    return (
+        f"Language/toolchain: {tc.language} via {tc.name}. Build/verify command: {cmd}. "
+        "Target OS is Windows 10/11 (must also work on Linux/macOS): no POSIX-only shell commands in build files."
+    )
+
+
+# ----------------------------------------------------------------------------- contract
 def _goal_fingerprint(goal: str) -> str:
     return hashlib.sha256(goal.strip().encode("utf-8")).hexdigest()[:16]
 
@@ -493,20 +644,14 @@ def load_contract(goal: str | None = None, output_dir: str = DEFAULT_OUTPUT_DIR)
 
 def save_contract(goal: str, contract: str, output_dir: str = DEFAULT_OUTPUT_DIR) -> None:
     paths = project_paths(output_dir)
-    os.makedirs(paths["root"], exist_ok=True)
     cleaned = strip_thinking(contract).strip()
     if len(cleaned) < 40:
         raise ValueError("Generated build contract was empty or too short.")
-    with open(paths["contract"], "w", encoding="utf-8") as f:
-        f.write(cleaned + "\n")
-    with open(paths["contract_meta"], "w", encoding="utf-8") as f:
-        json.dump(
-            {"goal_hash": _goal_fingerprint(goal), "updated_at": datetime.now().isoformat()},
-            f,
-        )
+    write_text(paths["contract"], cleaned + "\n")
+    _atomic_write_json(paths["contract_meta"], {"goal_hash": _goal_fingerprint(goal), "updated_at": datetime.now().isoformat()})
 
 
-def _compact_contract_for_plan(contract: str, limit: int = 1800) -> str:
+def _compact_contract(contract: str, limit: int = 1800) -> str:
     lines = []
     for line in contract.splitlines():
         s = line.strip()
@@ -516,99 +661,63 @@ def _compact_contract_for_plan(contract: str, limit: int = 1800) -> str:
     return "\n".join(lines)[:limit]
 
 
-def generate_contract(
-    goal: str,
-    max_tasks: int = 12,
-    api_url: str = API_URL,
-    model: str = MODEL,
-    max_tokens: int = 4096,
-    reasoning_effort: str = "default",
-    on_thought=None,
-    abort_ctrl: AbortController | None = None,
-    output_dir: str = DEFAULT_OUTPUT_DIR,
-) -> str:
-    tokens = max(512, int(max_tokens))
+def generate_contract(ctx: RunContext, goal: str) -> str:
+    cfg = ctx.cfg
+    tokens = max(512, int(cfg.max_tokens))
+    tc_name = tcs.detect_toolchain(ctx.root, override=cfg.language or None, goal=goal)
     system_prompt = (
-        "You are a principal software architect. Output a concise, authoritative "
-        "BUILD_CONTRACT with exact file layout, include/import paths, struct/type "
-        "definitions, function signatures, ownership rules, and compile command. "
-        "No prose essays or ASCII trees."
+        "You are a principal software architect. Output a concise, authoritative BUILD_CONTRACT with the exact file layout "
+        "(use backticked relative paths), module/import paths, type/struct/class definitions, function signatures, "
+        "ownership/error-handling rules and the exact build + test command. No prose essays or ASCII trees. "
+        + language_brief(tc_name, cfg.build_cmd)
     )
-    last_err = None
-    for retry_idx in range(LENGTH_RETRY_ATTEMPTS + 1):
-        if abort_ctrl and abort_ctrl.is_aborted:
-            raise GenerationAborted("Generation aborted by user.")
-        log(f"Generating BUILD_CONTRACT.md (attempt {retry_idx + 1}, max_tokens={tokens})...", output_dir)
-        payload = _build_payload(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Max files: {max_tasks}\nGoal:\n{goal[:2400]}"},
-            ],
-            temperature=0.15,
-            max_tokens=tokens,
-            stream=True,
-            reasoning_effort=reasoning_effort,
-        )
+    last_err: Exception | None = None
+    for attempt in range(LENGTH_RETRY_ATTEMPTS + 1):
+        ctx.abort.raise_if_aborted()
+        ctx.log(f"Generating {CONTRACT_FILENAME} (attempt {attempt + 1}, max_tokens={tokens}, toolchain={tc_name})...")
         try:
-            resp = open_chat(payload, api_url=api_url, retries=3, abort_ctrl=abort_ctrl, output_dir=output_dir)
-            raw, finish_reason = _consume_stream(resp, on_thought=on_thought, abort_ctrl=abort_ctrl)
-            cleaned = strip_thinking(raw).strip()
-            if finish_reason == "length" or len(cleaned) < 40:
-                last_err = LengthTruncatedError(
-                    f"Contract hit finish={finish_reason or 'length'} ({len(cleaned)} chars)"
-                )
-                tokens = min(MAX_TOKEN_CEILING, tokens + LENGTH_RETRY_STEP)
-                log(f"  [length-retry] {last_err}; escalating max_tokens -> {tokens}", output_dir)
-                continue
-            save_contract(goal, cleaned, output_dir=output_dir)
-            log(f"Saved BUILD_CONTRACT.md ({len(cleaned)} chars).", output_dir)
-            return cleaned
-        except GenerationAborted:
+            raw, finish, used = chat_complete(
+                ctx,
+                [{"role": "system", "content": system_prompt},
+                 {"role": "user", "content": f"Max files: {cfg.max_tasks}\nGoal:\n{goal[:2400]}"}],
+                temperature=0.15, max_tokens=tokens, on_thought=ctx.cb.thought,
+            )
+        except (GenerationAborted, ServerOOMError, ServerUnavailableError):
             raise
         except Exception as e:
-            if abort_ctrl and abort_ctrl.is_aborted:
-                raise GenerationAborted("Generation aborted by user.") from e
             last_err = e
-            log(f"Contract attempt failed: {e}", output_dir)
-            time.sleep(3)
-    raise RuntimeError(f"Failed to generate BUILD_CONTRACT.md: {last_err}")
+            ctx.log(f"Contract attempt failed: {e}")
+            ctx.abort.sleep(3)
+            continue
+        cleaned = strip_thinking(raw).strip()
+        if finish == "length" or len(cleaned) < 40:
+            last_err = LengthTruncatedError(f"Contract hit finish={finish or 'length'} ({len(cleaned)} chars)")
+            if finish == "length":
+                tokens = min(MAX_TOKEN_CEILING, used + LENGTH_RETRY_STEP)
+                ctx.log(f"  [length-retry] {last_err}; escalating max_tokens -> {tokens}")
+            else:
+                ctx.log(f"  [retry] {last_err}")
+            continue
+        save_contract(goal, cleaned, output_dir=ctx.root)
+        ctx.log(f"Saved {CONTRACT_FILENAME} ({len(cleaned)} chars).")
+        return cleaned
+    raise RuntimeError(f"Failed to generate {CONTRACT_FILENAME}: {last_err}")
 
 
-def ensure_contract(
-    goal: str,
-    max_tasks: int = 12,
-    api_url: str = API_URL,
-    model: str = MODEL,
-    max_tokens: int = 4096,
-    reasoning_effort: str = "default",
-    on_thought=None,
-    abort_ctrl: AbortController | None = None,
-    force: bool = False,
-    output_dir: str = DEFAULT_OUTPUT_DIR,
-) -> str:
+def ensure_contract(ctx: RunContext, goal: str, force: bool = False) -> str:
     if not force:
-        existing = load_contract(goal=goal, output_dir=output_dir)
+        existing = load_contract(goal=goal, output_dir=ctx.root)
         if existing:
             return existing
-    return generate_contract(
-        goal,
-        max_tasks=max_tasks,
-        api_url=api_url,
-        model=model,
-        max_tokens=max_tokens,
-        reasoning_effort=reasoning_effort,
-        on_thought=on_thought,
-        abort_ctrl=abort_ctrl,
-        output_dir=output_dir,
-    )
+    return generate_contract(ctx, goal)
 
 
+# ----------------------------------------------------------------------------- planning
 def _topo_sort_tasks(tasks: list[dict]) -> list[dict]:
     by_path = {t["path"]: t for t in tasks}
-    visited = set()
-    visiting = set()
-    ordered = []
+    visited: set[str] = set()
+    visiting: set[str] = set()
+    ordered: list[dict] = []
 
     def visit(path: str) -> None:
         if path in visited or path in visiting:
@@ -616,11 +725,11 @@ def _topo_sort_tasks(tasks: list[dict]) -> list[dict]:
         visiting.add(path)
         task = by_path.get(path)
         if task:
-            deps = [c for c in task.get("context_files", []) if c in by_path and c != path]
-            for dep in deps:
+            for dep in [c for c in task.get("context_files", []) if c in by_path and c != path]:
                 visit(dep)
-            visiting.remove(path)
-            visited.add(path)
+        visiting.discard(path)
+        visited.add(path)
+        if task:
             ordered.append(task)
 
     for t in tasks:
@@ -628,217 +737,173 @@ def _topo_sort_tasks(tasks: list[dict]) -> list[dict]:
     return ordered
 
 
-def _coherent_split_tasks(raw_tasks: list[dict], max_tasks: int) -> list[dict]:
-    seen = set()
-    normalized = []
+_MANIFEST_NAMES = {"package.json", "tsconfig.json", "pyproject.toml", "setup.py", "requirements.txt", "cargo.toml",
+                   "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"}
+_BUILD_NAMES = {"makefile", "cmakelists.txt", "meson.build", "gnumakefile"}
+_PAIRS = ((".c", (".h",)), (".cpp", (".hpp", ".h")), (".cc", (".h", ".hpp")), (".cxx", (".hpp", ".h")))
+
+
+def _clean_rel(p: str) -> str:
+    p = str(p).strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def coherent_split_tasks(raw_tasks: list[dict], max_tasks: int) -> list[dict]:
+    seen: set[str] = set()
+    normalized: list[dict] = []
     for item in raw_tasks[: max_tasks * 2]:
-        path = str(item.get("path", "")).strip().replace("\\", "/").lstrip("./")
-        if not path or os.path.isabs(path) or ".." in path.split("/") or path in seen:
+        if not isinstance(item, dict):
+            continue
+        path = _clean_rel(item.get("path", ""))
+        if not path or os.path.isabs(path) or re.match(r"^[A-Za-z]:", path) or ".." in path.split("/") or path in seen:
             continue
         seen.add(path)
-        ctx = []
-        for c in item.get("context_files", []):
-            c_norm = str(c).strip().replace("\\", "/").lstrip("./")
-            if c_norm and c_norm != path and c_norm not in ctx:
-                ctx.append(c_norm)
-        for ext, hdr_ext in ((".c", ".h"), (".cpp", ".hpp"), (".cc", ".h")):
+        ctx_files: list[str] = []
+        for c in item.get("context_files", []) or []:
+            c_norm = _clean_rel(c)
+            if c_norm and c_norm != path and c_norm not in ctx_files:
+                ctx_files.append(c_norm)
+        for ext, hdr_exts in _PAIRS:
             if path.endswith(ext):
                 base = path[: -len(ext)]
-                candidates = [f"{base}{hdr_ext}", f"include/{os.path.basename(base)}{hdr_ext}"]
-                for cand in candidates:
-                    if cand in seen and cand not in ctx:
-                        ctx.insert(0, cand)
-        desc = " ".join(str(item.get("prompt", "")).strip().split())[:110] or f"Implement {path}"
-        normalized.append(
-            {
-                "path": path,
-                "context_files": ctx,
-                "prompt": desc,
-                "status": "pending",
-            }
-        )
+                for hx in hdr_exts:
+                    for cand in (f"{base}{hx}", f"include/{os.path.basename(base)}{hx}"):
+                        if cand not in ctx_files:
+                            ctx_files.insert(0, cand)
+        desc = " ".join(str(item.get("prompt", "")).strip().split())[:140] or f"Implement {path}"
+        normalized.append({"path": path, "context_files": ctx_files, "prompt": desc, "status": "pending"})
+
+    paths_all = {t["path"] for t in normalized}
 
     def priority(t: dict) -> tuple[int, str]:
-        p = t["path"]
-        if p.endswith((".h", ".hpp", ".hxx")):
+        p, low = t["path"], t["path"].lower()
+        base = os.path.basename(low)
+        if base in _MANIFEST_NAMES or base.endswith((".csproj", ".sln")):
             return (0, p)
-        if p.lower() in ("makefile", "cmakelists.txt", "meson.build"):
+        if p.endswith((".h", ".hpp", ".hxx", ".hh", ".d.ts", ".pyi")) or re.search(r"(?:^|/)(types|models|schema|interfaces?)\.[a-z]+$", low):
+            return (0, p)
+        if base in _BUILD_NAMES:
             return (1, p)
-        if p.endswith(("main.c", "main.cpp", "app.py")):
+        if re.search(r"(?:^|/)(tests?|__tests__|spec)(/|$)|(?:^|/)(test_[^/]*|[^/]*_test\.[a-z]+|[^/]*\.(?:test|spec)\.[a-z]+)$", low):
+            return (4, p)
+        if re.search(r"(?:^|/)(main|app|index|program|__main__|server|cli)\.[a-z]+$", low):
             return (3, p)
         return (2, p)
 
     normalized.sort(key=priority)
     ordered = _topo_sort_tasks(normalized)[:max_tasks]
-
-    allowed = set()
+    allowed: set[str] = set()
     for t in ordered:
-        filtered = [c for c in t["context_files"] if c in allowed]
-        t["context_files"] = filtered[:4]
+        t["context_files"] = [c for c in t["context_files"] if c in allowed][:4]
         allowed.add(t["path"])
+    _ = paths_all
     return ordered
 
 
-def plan_tasks_synced(
-    prompt: str,
-    max_tasks: int = 12,
-    api_url: str = API_URL,
-    model: str = MODEL,
-    max_tokens: int = 4096,
-    reasoning_effort: str = "default",
-    on_thought=None,
-    stream: bool = True,
-    abort_ctrl: AbortController | None = None,
-    output_dir: str = DEFAULT_OUTPUT_DIR,
-) -> list[dict]:
-    contract = ensure_contract(
-        prompt,
-        max_tasks=max_tasks,
-        api_url=api_url,
-        model=model,
-        max_tokens=max_tokens,
-        reasoning_effort=reasoning_effort,
-        on_thought=on_thought,
-        abort_ctrl=abort_ctrl,
-        force=False,
-        output_dir=output_dir,
-    )
-    tokens = min(max(1024, int(max_tokens)), max(PLAN_MAX_TOKENS, int(max_tokens)))
+def plan_tasks_synced(ctx: RunContext, goal: str) -> list[dict]:
+    cfg = ctx.cfg
+    contract = ensure_contract(ctx, goal, force=False)
+    tc_name = tcs.detect_toolchain(ctx.root, override=cfg.language or None, goal=goal)
+    tokens = min(max(1024, int(cfg.max_tokens)), max(PLAN_MAX_TOKENS, int(cfg.max_tokens)))
     system_prompt = (
         "Output ONLY a compact JSON array (no markdown, no explanation). "
-        f"Exactly at most {max_tasks} items. Each item: "
+        f"At most {cfg.max_tasks} items. Each item: "
         '{"path":"...","context_files":["..."],"prompt":"concise scope"}. '
-        "Headers before implementations. Only reference earlier files in context_files."
+        "Interfaces/manifests (headers, types, package.json, Cargo.toml, go.mod, pom.xml...) before implementations; "
+        "include the build manifest and tests. Only reference EARLIER files in context_files. "
+        + language_brief(tc_name, cfg.build_cmd)
     )
-    user_prompt = (
-        f"Goal: {prompt[:700]}\n"
-        f"Contract:\n{_compact_contract_for_plan(contract, 2200)}"
-    )
-
-    last_err = None
-    for retry_idx in range(LENGTH_RETRY_ATTEMPTS + 1):
-        if abort_ctrl and abort_ctrl.is_aborted:
-            raise GenerationAborted("Generation aborted by user.")
-        log(f"Planning tasks (attempt {retry_idx + 1}, max_tokens={tokens})...", output_dir)
-        payload = _build_payload(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.1,
-            max_tokens=tokens,
-            stream=stream,
-            reasoning_effort=reasoning_effort,
-        )
+    user_prompt = f"Goal: {goal[:700]}\nContract:\n{_compact_contract(contract, 2200)}"
+    last_err: Exception | None = None
+    for attempt in range(LENGTH_RETRY_ATTEMPTS + 1):
+        ctx.abort.raise_if_aborted()
+        ctx.log(f"Planning tasks (attempt {attempt + 1}, max_tokens={tokens})...")
         try:
-            resp = open_chat(payload, api_url=api_url, retries=3, abort_ctrl=abort_ctrl, output_dir=output_dir)
-            if stream:
-                content, finish_reason = _consume_stream(resp, on_thought=on_thought, abort_ctrl=abort_ctrl)
-            else:
-                try:
-                    body = json.loads(resp.read().decode("utf-8"))
-                finally:
-                    if abort_ctrl:
-                        abort_ctrl.clear_response(resp)
-                    try:
-                        resp.close()
-                    except Exception:
-                        pass
-                choice = (body.get("choices") or [{}])[0]
-                finish_reason = str(choice.get("finish_reason") or "")
-                content = (choice.get("message") or {}).get("content") or ""
-            raw_tasks = extract_json_array(content)
-            ordered = _coherent_split_tasks(raw_tasks, max_tasks=max_tasks)
+            raw, finish, used = chat_complete(
+                ctx,
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                temperature=0.1, max_tokens=tokens, on_thought=ctx.cb.thought,
+            )
+            ordered = coherent_split_tasks(extract_json_array(raw), cfg.max_tasks)
             if not ordered:
                 raise ValueError("No valid relative file paths in planner output.")
-            if finish_reason == "length" and len(ordered) < max_tasks and retry_idx < LENGTH_RETRY_ATTEMPTS:
-                tokens = min(MAX_TOKEN_CEILING, tokens + LENGTH_RETRY_STEP)
-                log(f"  [length-retry] Plan truncated; escalating max_tokens -> {tokens}", output_dir)
+            if finish == "length" and len(ordered) < cfg.max_tasks and attempt < LENGTH_RETRY_ATTEMPTS:
+                tokens = min(MAX_TOKEN_CEILING, used + LENGTH_RETRY_STEP)
+                ctx.log(f"  [length-retry] plan truncated; escalating max_tokens -> {tokens}")
                 continue
             return ordered
-        except GenerationAborted:
+        except (GenerationAborted, ServerOOMError, ServerUnavailableError):
             raise
         except Exception as e:
-            if abort_ctrl and abort_ctrl.is_aborted:
-                raise GenerationAborted("Generation aborted by user.") from e
             last_err = e
-            tokens = min(MAX_TOKEN_CEILING, tokens + LENGTH_RETRY_STEP)
-            log(f"Planner attempt failed ({e}); escalating max_tokens -> {tokens}", output_dir)
-            time.sleep(3)
+            # escalate ONLY when the failure looks like truncation of our own output
+            if isinstance(e, ValueError) and "truncated" in str(e):
+                tokens = min(MAX_TOKEN_CEILING, tokens + LENGTH_RETRY_STEP)
+                ctx.log(f"Planner output truncated ({e}); max_tokens -> {tokens}")
+            else:
+                ctx.log(f"Planner attempt failed: {e}")
+            ctx.abort.sleep(3)
     raise RuntimeError(f"Planning failed: {last_err}")
 
 
-def extract_symbol_summary(file_path: str, max_lines: int = 45) -> str:
-    try:
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-    except OSError:
-        return ""
-    sigs = []
-    for ln in lines:
-        s = ln.strip()
-        if not s or s.startswith(("//", "/*", "*")):
-            continue
-        if re.match(
-            r"^(typedef\b|struct\s+\w+\s*\{|enum\s+\w+\s*\{|#define\s+\w+|extern\b|"
-            r"(?:static\s+)?(?:inline\s+)?(?:const\s+)?[A-Za-z_][\w\s\*]*\s+[A-Za-z_]\w*\s*\([^;]*\)\s*[;\{]?$)",
-            s,
-        ):
-            sigs.append(s[:160])
-            if len(sigs) >= max_lines:
-                break
-    return "\n".join(sigs)
+def create_plan(ctx: RunContext, goal: str) -> list[dict]:
+    """plan + persist (+ toolchain meta). Used by CLI and GUI."""
+    tasks = plan_tasks_synced(ctx, goal)
+    meta = _plan_meta(ctx, goal)
+    save_plan(goal, tasks, output_dir=ctx.root, meta=meta)
+    ctx.log(f"Planned {len(tasks)} tasks. Toolchain: {meta['toolchain']}")
+    ctx.tasks_changed(tasks)
+    return tasks
 
 
+def _plan_meta(ctx: RunContext, goal: str) -> dict:
+    name = tcs.detect_toolchain(ctx.root, override=ctx.cfg.language or None, goal=goal)
+    return {"toolchain": name, "toolchain_override": ctx.cfg.language, "build_cmd": ctx.cfg.build_cmd}
+
+
+# ----------------------------------------------------------------------------- symbols / context
 def update_symbols_manifest(output_dir: str, rel_path: str) -> None:
     paths = project_paths(output_dir)
-    full = os.path.join(paths["root"], rel_path)
-    summary = extract_symbol_summary(full)
-    manifest = {}
-    if os.path.exists(paths["symbols"]):
-        try:
-            with open(paths["symbols"], "r", encoding="utf-8") as f:
-                manifest = json.load(f)
-        except Exception:
-            manifest = {}
-    manifest[rel_path] = summary
-    with open(paths["symbols"], "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
+    summary = tcs.extract_symbol_summary(os.path.join(paths["root"], rel_path))
+    with _FILE_LOCK:
+        manifest: dict = {}
+        if os.path.exists(paths["symbols"]):
+            try:
+                with open(paths["symbols"], "r", encoding="utf-8") as f:
+                    manifest = json.load(f)
+            except Exception:
+                manifest = {}
+        manifest[rel_path] = summary
+        _atomic_write_json(paths["symbols"], manifest)
 
 
-def build_context_blob(
-    ctx_files: list[str],
-    contract_text: str,
-    output_dir: str = DEFAULT_OUTPUT_DIR,
-) -> str:
+def build_context_blob(ctx_files: list[str], contract_text: str, output_dir: str = DEFAULT_OUTPUT_DIR) -> str:
     paths = project_paths(output_dir)
-    parts = []
+    parts: list[str] = []
     used = 0
-
     if contract_text:
-        snippet = _compact_contract_for_plan(contract_text, 1800)
+        snippet = _compact_contract(contract_text, 1800)
         parts.append(f"\n--- {CONTRACT_FILENAME} (excerpt) ---\n{snippet}\n")
         used += len(snippet)
-
-    manifest = {}
+    manifest: dict = {}
     if os.path.exists(paths["symbols"]):
         try:
-            with open(paths["symbols"], "r", encoding="utf-8") as f:
+            with _FILE_LOCK, open(paths["symbols"], "r", encoding="utf-8") as f:
                 manifest = json.load(f)
         except Exception:
             manifest = {}
-
     for cf in ctx_files:
         full_cf = os.path.join(paths["root"], cf)
-        if not os.path.exists(full_cf):
+        if not os.path.isfile(full_cf):
             continue
         with open(full_cf, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
         room = min(MAX_CONTEXT_CHARS_PER_FILE, MAX_CONTEXT_CHARS_TOTAL - used)
         if room <= 250:
             break
-        if len(content) > room and cf in manifest and manifest[cf]:
+        if len(content) > room and manifest.get(cf):
             hdr = f"\n--- {cf} (symbols + head) ---\n{manifest[cf]}\n\n{content[: max(400, room // 2)]}\n"
             parts.append(hdr)
             used += len(hdr)
@@ -849,278 +914,245 @@ def build_context_blob(
     return "".join(parts)
 
 
+# ----------------------------------------------------------------------------- generation
 def generate_file_with_length_escalation(
+    ctx: RunContext,
     system_prompt: str,
     user_prompt: str,
-    base_max_tokens: int = 4096,
-    api_url: str = API_URL,
-    model: str = MODEL,
-    reasoning_effort: str = "default",
-    on_chunk=None,
-    on_thought=None,
-    on_retry=None,
-    abort_ctrl: AbortController | None = None,
-    output_dir: str = DEFAULT_OUTPUT_DIR,
+    base_max_tokens: int | None = None,
 ) -> tuple[str, int]:
-    tokens = max(512, int(base_max_tokens))
-    last_raw = ""
+    """Generates one file. max_tokens is escalated ONLY when the model reports finish_reason == 'length'."""
+    tokens = max(512, int(base_max_tokens or ctx.cfg.max_tokens))
     last_reason = ""
-
     for attempt in range(LENGTH_RETRY_ATTEMPTS + 1):
-        if abort_ctrl and abort_ctrl.is_aborted:
-            raise GenerationAborted("Generation aborted by user.")
-        payload = _build_payload(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.2,
-            max_tokens=tokens,
-            stream=True,
-            reasoning_effort=reasoning_effort,
+        ctx.abort.raise_if_aborted()
+
+        def on_chunk(chars: int, elapsed: float, tok=tokens) -> None:
+            if ctx.cb.chunk:
+                ctx.cb.chunk(chars, elapsed, tok)
+            elif not ctx.cb.log:
+                print(f"\r    streaming {chars} chars ({elapsed:.1f}s)", end="", flush=True)
+
+        raw, finish, used = chat_complete(
+            ctx,
+            [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            temperature=0.2, max_tokens=tokens, on_chunk=on_chunk, on_thought=ctx.cb.thought,
         )
-        resp = open_chat(payload, api_url=api_url, retries=3, abort_ctrl=abort_ctrl, output_dir=output_dir)
-        raw, finish_reason = _consume_stream(
-            resp,
-            on_chunk=on_chunk,
-            on_thought=on_thought,
-            print_progress=(on_chunk is None),
-            abort_ctrl=abort_ctrl,
-        )
-        last_raw = raw
-        last_reason = finish_reason
+        if not ctx.cb.chunk and not ctx.cb.log:
+            print()
+        last_reason = finish
         code, closed = extract_code(raw)
-
-        if finish_reason == "length" or (not closed and len(code.strip()) < MIN_OUTPUT_CHARS):
+        if finish == "length":
             if attempt < LENGTH_RETRY_ATTEMPTS:
-                next_tokens = min(MAX_TOKEN_CEILING, tokens + LENGTH_RETRY_STEP)
-                log(
-                    f"  [length-retry {attempt + 1}/{LENGTH_RETRY_ATTEMPTS}] "
-                    f"finish={finish_reason or 'truncated'}; escalating max_tokens {tokens} -> {next_tokens}",
-                    output_dir,
-                )
-                if on_retry:
-                    on_retry(attempt + 1, LENGTH_RETRY_ATTEMPTS, tokens, next_tokens)
-                tokens = next_tokens
+                nxt = min(MAX_TOKEN_CEILING, used + LENGTH_RETRY_STEP)
+                ctx.log(f"  [length-retry {attempt + 1}/{LENGTH_RETRY_ATTEMPTS}] finish=length; max_tokens {used} -> {nxt}")
+                if ctx.cb.retry:
+                    ctx.cb.retry(attempt + 1, LENGTH_RETRY_ATTEMPTS, used, nxt)
+                tokens = nxt
                 continue
-            raise LengthTruncatedError(
-                f"Exceeded {LENGTH_RETRY_ATTEMPTS} length retries (final max_tokens={tokens}, finish={last_reason})"
-            )
-
+            raise LengthTruncatedError(f"Exceeded {LENGTH_RETRY_ATTEMPTS} length retries (final max_tokens={used})")
+        if finish == "interrupted" and not closed:
+            raise ServerUnavailableError("Stream ended without a terminator and no complete code block was received.")
         if len(code.strip()) < MIN_OUTPUT_CHARS:
             raise ValueError("Empty/collapsed code output")
-        return code, tokens
-
-    code, _ = extract_code(last_raw)
-    if len(code.strip()) < MIN_OUTPUT_CHARS:
-        raise LengthTruncatedError(f"Empty output after finish={last_reason}")
-    return code, tokens
+        return code, used
+    raise LengthTruncatedError(f"Empty output after finish={last_reason}")
 
 
-def save_plan(goal: str, tasks: list[dict], output_dir: str = DEFAULT_OUTPUT_DIR) -> None:
-    paths = project_paths(output_dir)
-    os.makedirs(paths["root"], exist_ok=True)
-    with open(paths["plan"], "w", encoding="utf-8") as f:
-        json.dump({"goal": goal, "tasks": tasks}, f, indent=2)
-
-
-def load_plan(output_dir: str = DEFAULT_OUTPUT_DIR) -> tuple[str, list[dict]]:
-    paths = project_paths(output_dir)
-    if not os.path.exists(paths["plan"]):
-        return "", []
-    with open(paths["plan"], "r", encoding="utf-8") as f:
-        data = json.load(f)
-    return data.get("goal", ""), data.get("tasks", [])
-
-
-def shutil_which(cmd: str) -> str | None:
-    for p in os.environ.get("PATH", "").split(os.pathsep):
-        cand = os.path.join(p, cmd)
-        if os.path.isfile(cand) or os.path.isfile(cand + ".exe"):
-            return cand
-    return None
-
-
-def run_compile_check(output_dir: str = DEFAULT_OUTPUT_DIR) -> tuple[bool, str]:
-    root = os.path.abspath(output_dir or DEFAULT_OUTPUT_DIR)
-    makefile = os.path.join(root, "Makefile")
-    make_cmd = "mingw32-make" if shutil_which("mingw32-make") else ("make" if shutil_which("make") else None)
-    if os.path.exists(makefile) and make_cmd:
-        proc = subprocess.run([make_cmd], cwd=root, capture_output=True, text=True, timeout=180)
-        out = (proc.stdout + "\n" + proc.stderr).strip()
-        if proc.returncode == 0:
-            return True, out or "Build succeeded."
-        return False, out or f"Exit {proc.returncode}"
-
-    c_files = []
-    for dirpath, _, filenames in os.walk(root):
-        for fn in filenames:
-            if fn.endswith((".c", ".cpp")):
-                c_files.append(os.path.join(dirpath, fn))
-    if c_files:
-        compiler = "gcc" if shutil_which("gcc") else ("clang" if shutil_which("clang") else None)
-        if not compiler:
-            return False, "No gcc/clang/make found in PATH for syntax check."
-        cmd = [compiler, "-fsyntax-only", "-Wall", "-Wextra", f"-I{os.path.join(root, 'include')}", *c_files[:20]]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        out = (proc.stdout + "\n" + proc.stderr).strip()
-        return proc.returncode == 0, out or f"Exit {proc.returncode}"
-    return True, "No C/C++ source files found to syntax-check."
-
-
-def parse_compiler_errors(compiler_output: str, root_dir: str) -> dict[str, list[str]]:
-    """Groups compiler and Makefile diagnostics by relative project file path."""
-    grouped: dict[str, list[str]] = {}
-    root_norm = os.path.abspath(root_dir).replace("\\", "/").rstrip("/").lower()
-    current_file: str | None = None
-    diag_re = re.compile(r"^\s*([A-Za-z]:[\\/][^:\r\n]+|[^:\r\n]+\.(?:c|h|cpp|hpp|cc)):\d+:\d+:")
-    make_re = re.compile(r"^\s*(Makefile|makefile|GNUmakefile):(\d+):\s*(.+)$")
-
-    lines = (compiler_output or "").splitlines()
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        m_make = make_re.match(stripped)
-        if m_make:
-            rel = "Makefile"
-            current_file = rel
-            ctx_window = "\n".join(lines[max(0, i - 4) : min(len(lines), i + 3)])
-            grouped.setdefault(rel, []).append(ctx_window)
-            continue
-
-        m = diag_re.match(stripped)
-        if m:
-            raw_path = m.group(1).replace("\\", "/")
-            abs_p = os.path.abspath(raw_path).replace("\\", "/").lower()
-            if abs_p.startswith(root_norm + "/"):
-                rel = abs_p[len(root_norm) + 1 :]
-            else:
-                rel = raw_path.lstrip("./")
-            current_file = rel
-            grouped.setdefault(current_file, []).append(stripped)
-        elif current_file and (line.startswith(" ") or stripped.startswith(("note:", "error:", "warning:", "|", "^", "~"))):
-            if len(grouped[current_file]) < 60:
-                grouped[current_file].append(line.rstrip())
-
-    if not grouped:
-        for obj_m in re.finditer(r"build/([A-Za-z0-9_-]+)\.o", compiler_output or ""):
-            src_guess = f"src/{obj_m.group(1)}.c"
-            if os.path.exists(os.path.join(root_dir, src_guess)):
-                grouped.setdefault(src_guess, []).append(compiler_output[-MAX_REPAIR_ERROR_CHARS:])
-    return grouped
-
-
-def _related_headers_for_file(root_dir: str, rel_path: str) -> list[str]:
-    if rel_path.lower() == "makefile":
-        return []
-    candidates = []
-    base = os.path.splitext(rel_path)[0]
-    stem = os.path.basename(base)
-    for c in (
-        f"{base}.h",
-        f"{base}.hpp",
-        f"include/{stem}.h",
-        f"include/{stem}.hpp",
-        "include/wal.h",
-        "include/kv.h",
-    ):
-        if c != rel_path and c not in candidates and os.path.exists(os.path.join(root_dir, c)):
-            candidates.append(c)
-    return candidates[:4]
-
-
-def repair_failed_builds(
-    goal: str,
-    tasks: list[dict] | None = None,
-    max_repairs: int = MAX_REPAIR_PASSES,
-    max_tokens: int = 4096,
-    api_url: str = API_URL,
-    model: str = MODEL,
-    reasoning_effort: str = "default",
-    output_dir: str = DEFAULT_OUTPUT_DIR,
-    abort_ctrl: AbortController | None = None,
-) -> bool:
-    """Autonomous compile-error feedback loop: compiles, diagnoses per-file errors, rewrites, repeats."""
-    root = os.path.abspath(output_dir or DEFAULT_OUTPUT_DIR)
-    contract_text = load_contract(goal=goal, output_dir=output_dir) or load_contract(output_dir=output_dir)
-    repair_system = (
-        "You are an expert C11/Windows systems debugger. Fix ONLY the build/compiler errors "
-        "and warnings in the target file while preserving public APIs and contract compatibility. "
-        "For Makefile on Windows mingw32-make, never use 'mkdir -p'; use Windows-safe directory creation. "
-        "Output ONLY the complete corrected file inside a single fenced code block."
+def _gen_system_prompt(tc_name: str, cfg: BuildConfig) -> str:
+    return (
+        "You are an expert software engineer. Follow BUILD_CONTRACT strictly. "
+        "Output ONLY the complete file inside a single fenced code block. "
+        "Keep every type, field and function signature compatible with the context files. "
+        + language_brief(tc_name, cfg.build_cmd)
     )
 
-    for pass_num in range(1, max_repairs + 1):
-        if abort_ctrl and abort_ctrl.is_aborted:
-            log("Auto-repair aborted by user.", output_dir)
-            return False
 
-        ok, diag_out = run_compile_check(output_dir)
-        if ok:
-            log(f"[auto-repair] Build succeeded on pass {pass_num}.", output_dir)
+# ----------------------------------------------------------------------------- build check / repair
+def run_compile_check(ctx_or_dir, language: str = "", build_cmd: str = "", goal: str = "") -> tuple[bool, str]:
+    """Back-compat wrapper returning (ok, output)."""
+    root = ctx_or_dir.root if isinstance(ctx_or_dir, RunContext) else os.path.abspath(ctx_or_dir or DEFAULT_OUTPUT_DIR)
+    if isinstance(ctx_or_dir, RunContext):
+        language, build_cmd = ctx_or_dir.cfg.language, ctx_or_dir.cfg.build_cmd
+    name = tcs.detect_toolchain(root, override=language or None, goal=goal)
+    res = tcs.run_build(root, name, build_cmd)
+    return res.ok, res.output
+
+
+def _error_signature(diags: list[tcs.Diagnostic], raw: str) -> str:
+    errs = [d for d in diags if d.severity == "error"] or diags
+    key = "|".join(sorted(f"{d.file}:{re.sub(r'[0-9]+', 'N', d.message)[:100]}" for d in errs)) or raw[-400:]
+    return hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()
+
+
+def _repair_system_prompt(tc_name: str, rel_path: str, is_manifest: bool) -> str:
+    tc = tcs.TOOLCHAINS[tc_name]
+    base = (
+        f"You are an expert {tc.language} build/debug engineer ({tc.description}) working on Windows 10/11. "
+        "Fix ONLY the diagnostics listed for the target file; preserve every public API and BUILD_CONTRACT compatibility. "
+        f"{tc.repair_hint} "
+    )
+    if is_manifest:
+        base += (
+            "The target is a build manifest: keep all existing targets, source lists and flags; make rules portable "
+            "(no POSIX-only shell commands) and syntactically valid (Makefile recipes need TAB indentation). "
+        )
+    return base + "Output ONLY the complete corrected file inside a single fenced code block."
+
+
+def repair_file(ctx: RunContext, goal: str, rel_path: str, err_lines: list[str], contract_text: str,
+                tc_name: str, previous_failed: bool) -> bool:
+    root = ctx.root
+    full_path = os.path.join(root, rel_path)
+    if not os.path.isfile(full_path):
+        return False
+    with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+        current = f.read()
+    related = tcs.local_dependencies(root, rel_path)
+    ctx_blob = build_context_blob(related, contract_text, output_dir=root)
+    err_blob = "\n".join(err_lines)[-MAX_REPAIR_ERROR_CHARS:]
+    hints = tcs.repair_hints_for(err_blob)
+    is_manifest = os.path.basename(rel_path).lower() in _BUILD_NAMES | _MANIFEST_NAMES or rel_path.lower().endswith((".csproj", ".sln"))
+    user_prompt = (
+        f"Goal: {goal[:800]}\nTarget file to fix: {rel_path}\n"
+        f"Diagnostics (warnings count as errors when the build uses -Werror/strict mode):\n{err_blob}\n"
+        + (f"Known fix guidance:\n{hints}\n" if hints else "")
+        + ("NOTE: a previous automated fix did not change these errors. Re-check the root cause, including constants/"
+           "sizes/signatures declared in the related interface files below.\n" if previous_failed else "")
+        + f"{ctx_blob}\n--- Current {rel_path} ---\n{current[:9000]}\n"
+    )
+    fixed, used = generate_file_with_length_escalation(ctx, _repair_system_prompt(tc_name, rel_path, is_manifest), user_prompt)
+    if fixed.strip() == current.strip():
+        ctx.log(f"[auto-repair] Model returned {rel_path} unchanged.")
+        return False
+    if len(current) > 600 and len(fixed) < 0.4 * len(current):
+        ctx.log(f"[auto-repair] Rejected fix for {rel_path}: output shrank {len(current)}B -> {len(fixed)}B (likely truncation).")
+        return False
+    write_text(full_path, fixed)
+    update_symbols_manifest(root, rel_path)
+    ctx.log(f"[auto-repair] Patched {rel_path} ({len(fixed)}B, tokens={used})")
+    return True
+
+
+def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = None) -> bool:
+    """Autonomous check -> diagnose -> (deterministic fix | LLM fix) -> re-check loop for any supported toolchain."""
+    cfg, root = ctx.cfg, ctx.root
+    goal = goal or "Fix the build errors."
+    contract_text = load_contract(goal=goal, output_dir=root) or load_contract(output_dir=root)
+    tc_name = tcs.detect_toolchain(root, override=cfg.language or None, goal=goal)
+    if ctx.cb.toolchain:
+        ctx.cb.toolchain(tc_name, tcs.toolchain_banner(root, tc_name, cfg.build_cmd))
+    ctx.log(f"[auto-repair] toolchain: {tcs.toolchain_banner(root, tc_name, cfg.build_cmd)}")
+
+    prev_sig, stuck = "", 0
+    for pass_num in range(1, max(1, cfg.max_repairs) + 1):
+        if ctx.abort.is_aborted:
+            ctx.log("Auto-repair aborted by user.")
+            return False
+        ctx.status(f"Build check (pass {pass_num}/{cfg.max_repairs})...")
+        res = tcs.run_build(root, tc_name, cfg.build_cmd)
+        if res.ok:
+            note = f" (unverified: {res.skipped_reason})" if res.skipped_reason else ""
+            ctx.log(f"[auto-repair] Build succeeded on pass {pass_num}{note}.")
+            if tasks is not None:
+                reconcile_tasks(root, tasks, build_ok=True)
+                save_plan(goal, tasks, output_dir=root)
+                ctx.tasks_changed(tasks)
             return True
-
-        log(f"[auto-repair pass {pass_num}/{max_repairs}] Build failed; diagnosing errors...", output_dir)
-        grouped = parse_compiler_errors(diag_out, root)
-        if not grouped:
-            log("[auto-repair] Could not map compiler errors to project files; stopping repair loop.", output_dir)
+        if cfg.max_repairs <= 0:
             return False
+
+        ctx.log(f"[auto-repair pass {pass_num}/{cfg.max_repairs}] Build failed; diagnosing...")
+        fixed_det = tcs.deterministic_autofix(root, tc_name, res.output)
+        if fixed_det:
+            ctx.log(f"[auto-repair] Deterministic fix applied (no LLM) to: {', '.join(fixed_det)}")
+            prev_sig = ""
+            continue
+
+        diags = tcs.parse_diagnostics(res.output, root)
+        grouped = tcs.group_diagnostics(diags, tc_name, root, res.output, MAX_REPAIR_ERROR_CHARS)
+        if not grouped:
+            ctx.log("[auto-repair] Could not map diagnostics to any project file and no build manifest exists.\n"
+                    f"  Toolchain: {tc_name}. Last output:\n{res.output[-1200:]}\n"
+                    "  Try --language/--build-cmd, or create the manifest. Stopping repair loop.")
+            return False
+        ctx.log("[auto-repair] diagnostics -> " + ", ".join(f"{f} ({len(v)})" for f, v in list(grouped.items())[:8]))
+
+        sig = _error_signature(diags, res.output)
+        stuck = stuck + 1 if sig == prev_sig else 0
+        prev_sig = sig
+        if stuck >= 2:
+            ctx.log("[auto-repair] Same errors after two consecutive fixes; stopping to avoid a loop.\n" + res.output[-1200:])
+            return False
+
+        # rank: most errors first; when stuck also try the interface files the failing files depend on
+        err_count = {d.file: 0 for d in diags if d.file}
+        for d in diags:
+            if d.file and d.severity == "error":
+                err_count[d.file] += 1
+        targets = sorted(grouped, key=lambda f: (-err_count.get(f, 0), f))[:MAX_REPAIR_FILES_PER_PASS]
+        if stuck >= 1:
+            for f in list(targets):
+                for dep in tcs.local_dependencies(root, f):
+                    if dep not in grouped and dep not in targets and len(targets) < MAX_REPAIR_FILES_PER_PASS + 3:
+                        grouped[dep] = [f"(context) errors surface in {f}; verify that {dep} declares consistent "
+                                        f"types/sizes/signatures.\n" + "\n".join(grouped[f][:3])]
+                        targets.append(dep)
 
         repaired_any = False
-        for rel_path, err_lines in grouped.items():
-            if abort_ctrl and abort_ctrl.is_aborted:
+        for rel in targets:
+            if ctx.abort.is_aborted:
                 return False
-            full_path = os.path.join(root, rel_path)
-            if not os.path.exists(full_path):
-                continue
-            with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-                current_code = f.read()
-
-            hdr_ctx = build_context_blob(_related_headers_for_file(root, rel_path), contract_text, output_dir=output_dir)
-            err_blob = "\n".join(err_lines)[-MAX_REPAIR_ERROR_CHARS:]
-            user_prompt = (
-                f"Goal: {goal[:800]}\n"
-                f"Target file to fix: {rel_path}\n"
-                f"Compiler/Make diagnostics (treat warnings as errors):\n{err_blob}\n"
-                f"{hdr_ctx}\n"
-                f"--- Current {rel_path} ---\n{current_code[:9000]}\n"
-            )
+            ctx.status(f"Repair pass {pass_num}/{cfg.max_repairs}: {rel}")
             try:
-                fixed_code, used_tokens = generate_file_with_length_escalation(
-                    repair_system,
-                    user_prompt,
-                    base_max_tokens=max_tokens,
-                    api_url=api_url,
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    abort_ctrl=abort_ctrl,
-                    output_dir=output_dir,
-                )
-                with open(full_path, "w", encoding="utf-8") as f:
-                    f.write(fixed_code)
-                update_symbols_manifest(output_dir, rel_path)
-                repaired_any = True
-                log(f"[auto-repair] Patched {rel_path} ({len(fixed_code)}B, tokens={used_tokens})", output_dir)
-                if tasks is not None:
-                    for t in tasks:
-                        if t.get("path") == rel_path:
-                            t["status"] = "done"
-                    save_plan(goal, tasks, output_dir=output_dir)
+                if repair_file(ctx, goal, rel, grouped[rel], contract_text, tc_name, previous_failed=stuck >= 1):
+                    repaired_any = True
+                    if tasks is not None:
+                        for t in tasks:
+                            if t.get("path") == rel:
+                                t["status"] = "done"
+                                t["repairs"] = int(t.get("repairs", 0)) + 1
+                        save_plan(goal, tasks, output_dir=root)
+                        ctx.tasks_changed(tasks)
             except GenerationAborted:
                 return False
+            except (ServerOOMError, ServerUnavailableError) as e:
+                ctx.log(f"[auto-repair] Server problem, stopping repair: {e}")
+                return False
             except Exception as e:
-                log(f"[auto-repair] Failed to patch {rel_path}: {e}", output_dir)
-
+                ctx.log(f"[auto-repair] Failed to patch {rel}: {e}")
         if not repaired_any:
-            log("[auto-repair] No files were patched; stopping repair loop.", output_dir)
+            ctx.log("[auto-repair] No files were patched; stopping repair loop.")
             return False
 
-    ok, final_diag = run_compile_check(output_dir)
-    if ok:
-        log("[auto-repair] Build succeeded after repair passes.", output_dir)
+    res = tcs.run_build(root, tc_name, cfg.build_cmd)
+    if res.ok:
+        ctx.log("[auto-repair] Build succeeded after repair passes.")
+        if tasks is not None:
+            reconcile_tasks(root, tasks, build_ok=True)
+            save_plan(goal, tasks, output_dir=root)
+            ctx.tasks_changed(tasks)
         return True
-    log(f"[auto-repair] Build still failing after {max_repairs} passes:\n{final_diag[-1500:]}", output_dir)
+    ctx.log(f"[auto-repair] Build still failing after {cfg.max_repairs} passes:\n{res.output[-1500:]}")
     return False
+
+
+def collect_artifacts(root: str, limit: int = 12) -> list[str]:
+    found: list[str] = []
+    for d in ("build", "bin", "dist", "out", "target/debug", "target/release", "obj"):
+        base = os.path.join(root, d)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [x for x in dirnames if x not in ("deps", "incremental", ".fingerprint", "CMakeFiles")]
+            for fn in filenames:
+                if fn.endswith((".exe", ".dll", ".so", ".a", ".dylib", ".jar", ".wasm", ".whl")) or (
+                    os.access(os.path.join(dirpath, fn), os.X_OK) and "." not in fn and not fn.startswith("build")
+                ):
+                    found.append(os.path.relpath(os.path.join(dirpath, fn), root).replace("\\", "/"))
+            if len(found) >= limit:
+                return found[:limit]
+    return found
 
 
 def render_progress(tasks: list[dict]) -> str:
@@ -1131,203 +1163,212 @@ def render_progress(tasks: list[dict]) -> str:
     return f"[{bar}] {pct}% ({done}/{total})"
 
 
-def execute_tasks(
-    goal: str,
-    tasks: list[dict],
-    max_tokens: int = 4096,
-    api_url: str = API_URL,
-    model: str = MODEL,
-    max_tasks: int = 12,
-    reasoning_effort: str = "default",
-    output_dir: str = DEFAULT_OUTPUT_DIR,
-    abort_ctrl: AbortController | None = None,
-    halt_on_failure: bool = True,
-    auto_repair: bool = AUTO_REPAIR_ON_BUILD_FAIL,
-    max_repairs: int = MAX_REPAIR_PASSES,
-) -> bool:
-    paths = project_paths(output_dir)
-    os.makedirs(paths["root"], exist_ok=True)
-    contract_text = ensure_contract(
-        goal,
-        max_tasks=max_tasks,
-        api_url=api_url,
-        model=model,
-        max_tokens=max_tokens,
-        reasoning_effort=reasoning_effort,
-        abort_ctrl=abort_ctrl,
-        force=False,
-        output_dir=output_dir,
-    )
+# ----------------------------------------------------------------------------- unified build loop
+def execute_tasks(ctx: RunContext, goal: str, tasks: list[dict]) -> bool:
+    """THE build loop - used verbatim by the CLI and the GUI."""
+    cfg, root = ctx.cfg, ctx.root
+    os.makedirs(root, exist_ok=True)
+    reconcile_tasks(root, tasks)
+    contract_text = ensure_contract(ctx, goal, force=False)
+    tc_name = tcs.detect_toolchain(root, override=cfg.language or None, goal=goal)
+    banner = tcs.toolchain_banner(root, tc_name, cfg.build_cmd)
+    if ctx.cb.toolchain:
+        ctx.cb.toolchain(tc_name, banner)
+    save_plan(goal, tasks, output_dir=root, meta=_plan_meta(ctx, goal))
+    ctx.log(f"Output dir: {root} | Toolchain: {banner} | Goal: {goal[:140]}")
+    system_prompt = _gen_system_prompt(tc_name, cfg)
 
-    system_prompt = (
-        "You are an expert systems developer. Follow BUILD_CONTRACT strictly. "
-        "Output ONLY the complete file inside a single fenced code block. "
-        "Keep every type, struct field, and function signature compatible with context files."
-    )
-    log(f"Output dir: {paths['root']} | Goal: {goal[:160]}", output_dir)
-
-    all_tasks_ok = True
+    all_ok = True
+    total = len(tasks)
     for i, task in enumerate(tasks, 1):
-        if abort_ctrl and abort_ctrl.is_aborted:
-            log("Aborted by user.", output_dir)
+        if ctx.abort.is_aborted:
+            ctx.log("Aborted by user.")
+            save_plan(goal, tasks, output_dir=root)
             return False
-
-        rel_path = task["path"]
-        full_path = os.path.join(paths["root"], rel_path)
-        if (
-            task.get("status") == "done"
-            and os.path.exists(full_path)
-            and os.path.getsize(full_path) >= MIN_OUTPUT_CHARS
-        ):
-            update_symbols_manifest(output_dir, rel_path)
-            log(f"{render_progress(tasks)} ({i}/{len(tasks)}) SKIP {rel_path}", output_dir)
+        rel = task["path"]
+        full = os.path.join(root, rel)
+        if task.get("status") == "done" and os.path.isfile(full) and os.path.getsize(full) >= MIN_OUTPUT_CHARS:
+            update_symbols_manifest(root, rel)
+            ctx.log(f"{render_progress(tasks)} ({i}/{total}) SKIP {rel}")
             continue
 
-        log(f"{render_progress(tasks)} ({i}/{len(tasks)}) BUILD {rel_path} (max_tokens={max_tokens})", output_dir)
-        os.makedirs(os.path.dirname(full_path) or paths["root"], exist_ok=True)
-
-        ctx_blob = build_context_blob(task.get("context_files", []), contract_text, output_dir=output_dir)
-        user_prompt = f"Project goal: {goal[:1500]}\nTarget file: {rel_path}\nTask: {task['prompt']}\n{ctx_blob}"
+        task["status"] = "building"
+        ctx.tasks_changed(tasks)
+        if ctx.cb.new_file:
+            ctx.cb.new_file(f"[{i}/{total}] {rel}")
+        ctx.status(f"[{i}/{total}] Building {rel} (tokens={cfg.max_tokens})...")
+        ctx.log(f"{render_progress(tasks)} ({i}/{total}) BUILD {rel} (max_tokens={cfg.max_tokens})")
+        os.makedirs(os.path.dirname(full) or root, exist_ok=True)
+        ctx_blob = build_context_blob(task.get("context_files", []), contract_text, output_dir=root)
+        user_prompt = f"Project goal: {goal[:1500]}\nTarget file: {rel}\nTask: {task['prompt']}\n{ctx_blob}"
         t0 = time.time()
         try:
-            code, used_tokens = generate_file_with_length_escalation(
-                system_prompt,
-                user_prompt,
-                base_max_tokens=max_tokens,
-                api_url=api_url,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                abort_ctrl=abort_ctrl,
-                output_dir=output_dir,
-            )
-            with open(full_path, "w", encoding="utf-8") as f:
-                f.write(code)
-            update_symbols_manifest(output_dir, rel_path)
+            code, used = generate_file_with_length_escalation(ctx, system_prompt, user_prompt)
+            write_text(full, code)
+            update_symbols_manifest(root, rel)
             task["status"] = "done"
-            save_plan(goal, tasks, output_dir=output_dir)
-            log(
-                f"{render_progress(tasks)} DONE {rel_path} ({len(code)}B, tokens={used_tokens}, {time.time() - t0:.1f}s)",
-                output_dir,
-            )
+            save_plan(goal, tasks, output_dir=root)
+            ctx.tasks_changed(tasks)
+            ctx.log(f"{render_progress(tasks)} DONE {rel} ({len(code)}B, tokens={used}, {time.time() - t0:.1f}s)")
         except GenerationAborted:
-            save_plan(goal, tasks, output_dir=output_dir)
-            log(f"Stopped during {rel_path}.", output_dir)
+            task["status"] = "pending"
+            save_plan(goal, tasks, output_dir=root)
+            ctx.tasks_changed(tasks)
+            ctx.log(f"Stopped during {rel}.")
+            return False
+        except (ServerOOMError, ServerUnavailableError) as e:
+            # infrastructure failure, not a code failure: keep the task pending and stop (continuing would just thrash)
+            task["status"] = "pending"
+            save_plan(goal, tasks, output_dir=root)
+            ctx.tasks_changed(tasks)
+            ctx.log(f"SERVER PROBLEM on {rel}: {e}")
+            ctx.log("Stopping the queue (even with 'continue on error') so the server is not hammered. Fix the server, then Resume.")
             return False
         except Exception as e:
             task["status"] = "failed"
-            all_tasks_ok = False
-            save_plan(goal, tasks, output_dir=output_dir)
-            log(f"{render_progress(tasks)} FAIL {rel_path}: {e}", output_dir)
-            if halt_on_failure:
-                log("Halting queue to preserve cross-file coherence. Fix/retry this file before continuing.", output_dir)
+            all_ok = False
+            save_plan(goal, tasks, output_dir=root)
+            ctx.tasks_changed(tasks)
+            ctx.log(f"{render_progress(tasks)} FAIL {rel}: {e}")
+            if cfg.halt_on_failure:
+                ctx.log("Halting queue to preserve cross-file coherence. Fix/retry this file before continuing.")
                 return False
 
-    if auto_repair and not (abort_ctrl and abort_ctrl.is_aborted):
-        repaired_ok = repair_failed_builds(
-            goal=goal,
-            tasks=tasks,
-            max_repairs=max_repairs,
-            max_tokens=max_tokens,
-            api_url=api_url,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            output_dir=output_dir,
-            abort_ctrl=abort_ctrl,
-        )
-        return all_tasks_ok and repaired_ok
-    return all_tasks_ok
+    for p in tcs.check_contract_consistency(root, [t["path"] for t in tasks], contract_text):
+        ctx.log(f"[contract] {p}")
+
+    build_ok = True
+    if cfg.auto_repair and cfg.max_repairs > 0 and not ctx.abort.is_aborted:
+        ctx.status(f"Compile/repair (up to {cfg.max_repairs} passes)...")
+        build_ok = repair_failed_builds(ctx, goal, tasks)
+    elif not ctx.abort.is_aborted:
+        ctx.status("Build check...")
+        res = tcs.run_build(root, tc_name, cfg.build_cmd)
+        build_ok = res.ok
+        ctx.log(f"[build] {'OK' if res.ok else 'FAILED'}\n{res.output[-1500:]}")
+    reconcile_tasks(root, tasks, build_ok=build_ok if all_ok else None)
+    save_plan(goal, tasks, output_dir=root)
+    ctx.tasks_changed(tasks)
+    arts = collect_artifacts(root)
+    if arts:
+        ctx.log("[artifacts] " + ", ".join(arts))
+    return all_ok and build_ok
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Modular autonomous builder for Extensa.")
-    parser.add_argument("prompt", nargs="?", help="Goal prompt to plan and build.")
-    parser.add_argument("--prompt-file", help="Read goal prompt from a text/markdown file.")
-    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, help="Target output directory.")
-    parser.add_argument("--resume", action="store_true", help="Resume existing auto_plan.json.")
-    parser.add_argument("--plan-only", action="store_true", help="Generate auto_plan.json and exit.")
-    parser.add_argument("--repair-only", action="store_true", help="Run compile-and-repair loop on existing output-dir.")
-    parser.add_argument("--rebuild-contract", action="store_true", help="Force regenerate BUILD_CONTRACT.md.")
-    parser.add_argument("--continue-on-error", action="store_true", help="Do not halt queue on file failure.")
-    parser.add_argument("--no-auto-restart", action="store_true", help="Disable auto-restarting Extensa on OOM.")
-    parser.add_argument("--no-auto-repair", action="store_true", help="Disable autonomous compile-error repair.")
-    parser.add_argument("--max-repairs", type=int, default=MAX_REPAIR_PASSES)
-    parser.add_argument("--max-tasks", type=int, default=12)
-    parser.add_argument("--max-tokens", type=int, default=4096)
-    parser.add_argument(
-        "--reasoning-effort",
-        choices=["default", "none", "low", "medium", "high"],
-        default="default",
+# ----------------------------------------------------------------------------- CLI
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Autonomous multi-language builder for a local OpenAI-compatible LLM (Extensa).")
+    p.add_argument("prompt", nargs="?", help="Goal prompt to plan and build.")
+    p.add_argument("--prompt-file", help="Read goal prompt from a text/markdown file.")
+    p.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR)
+    p.add_argument("--api-url", default=API_URL)
+    p.add_argument("--model", default=MODEL)
+    p.add_argument("--resume", action="store_true", help="Resume existing auto_plan.json.")
+    p.add_argument("--plan-only", action="store_true")
+    p.add_argument("--repair-only", action="store_true", help="Run build/diagnose/repair loop on the existing output dir.")
+    p.add_argument("--check-only", action="store_true", help="Run the build once, print parsed diagnostics. No LLM calls.")
+    p.add_argument("--detect", action="store_true", help="Print detected toolchain and exit.")
+    p.add_argument("--sync-status", action="store_true", help="Reconcile auto_plan.json with files on disk (+build result) and exit.")
+    p.add_argument("--rebuild-contract", action="store_true")
+    p.add_argument("--language", default="", help="Force toolchain: c, c++, cmake, python, typescript, javascript, rust, go, java, gradle, kotlin, csharp, sql, shell")
+    p.add_argument("--build-cmd", default="", help="Override build/verify command (shell string), e.g. \"npm run build && npm test\"")
+    p.add_argument("--continue-on-error", action="store_true")
+    p.add_argument("--no-auto-repair", action="store_true")
+    p.add_argument("--max-repairs", type=int, default=MAX_REPAIR_PASSES)
+    p.add_argument("--max-tasks", type=int, default=12)
+    p.add_argument("--max-tokens", type=int, default=4096)
+    p.add_argument("--reasoning-effort", choices=["default", "none", "low", "medium", "high"], default="default")
+    g = p.add_argument_group("server lifecycle")
+    g.add_argument("--no-auto-restart", action="store_true", help="Never restart the server (OOM => backoff, shrink tokens, halt).")
+    g.add_argument("--server-start", default="", help="Server start command or .bat (default: env EXTENSA_START_CMD/EXTENSA_START_BAT, "
+                                                      "then <builder dir>\\start.bat, EXTENSA_DIR\\start.bat)")
+    g.add_argument("--server-kill-image", default="", help="Optional fallback: also taskkill this image name (e.g. extensa.exe).")
+    g.add_argument("--server-dry-run", action="store_true", help="Log what a restart would do without touching processes.")
+    g.add_argument("--max-restarts", type=int, default=3)
+    g.add_argument("--oom-max-retries", type=int, default=3)
+    return p
+
+
+def config_from_args(a: argparse.Namespace) -> BuildConfig:
+    return BuildConfig(
+        output_dir=a.output_dir, api_url=a.api_url, model=a.model, reasoning_effort=a.reasoning_effort,
+        max_tokens=a.max_tokens, max_tasks=a.max_tasks, max_repairs=a.max_repairs, language=a.language,
+        build_cmd=a.build_cmd, auto_repair=not a.no_auto_repair, halt_on_failure=not a.continue_on_error,
+        auto_restart=not a.no_auto_restart, server_start=a.server_start, server_kill_image=a.server_kill_image,
+        server_dry_run=a.server_dry_run, max_server_restarts=a.max_restarts, oom_max_retries=a.oom_max_retries,
     )
-    args = parser.parse_args()
-    global AUTO_RESTART_ON_OOM
-    if args.no_auto_restart:
-        AUTO_RESTART_ON_OOM = False
 
-    abort_ctrl = AbortController()
 
-    if args.repair_only:
-        goal, tasks = load_plan(args.output_dir)
-        ok = repair_failed_builds(
-            goal=goal or "Fix C11 build errors.",
-            tasks=tasks,
-            max_repairs=args.max_repairs,
-            max_tokens=args.max_tokens,
-            reasoning_effort=args.reasoning_effort,
-            output_dir=args.output_dir,
-            abort_ctrl=abort_ctrl,
-        )
-        log(f"Repair finished ({'OK' if ok else 'FAILED'})", args.output_dir)
-        return
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = config_from_args(args)
+    abort = AbortController()
+    ctx = RunContext(cfg, abort=abort)
+    root = ctx.root
 
-    if args.resume and os.path.exists(project_paths(args.output_dir)["plan"]):
-        goal, tasks = load_plan(args.output_dir)
-        if args.rebuild_contract:
-            ensure_contract(
-                goal,
-                max_tasks=args.max_tasks,
-                max_tokens=args.max_tokens,
-                reasoning_effort=args.reasoning_effort,
-                abort_ctrl=abort_ctrl,
-                force=True,
-                output_dir=args.output_dir,
-            )
-    else:
-        goal = args.prompt
-        if args.prompt_file:
-            with open(args.prompt_file, "r", encoding="utf-8") as f:
-                goal = f.read().strip()
-        if not goal:
-            goal = input("Enter build prompt: ").strip()
-        if not goal:
-            sys.exit("No prompt provided.")
-        tasks = plan_tasks_synced(
-            goal,
-            max_tasks=args.max_tasks,
-            max_tokens=args.max_tokens,
-            reasoning_effort=args.reasoning_effort,
-            abort_ctrl=abort_ctrl,
-            output_dir=args.output_dir,
-        )
-        save_plan(goal, tasks, output_dir=args.output_dir)
-        log(f"Planned {len(tasks)} tasks.", args.output_dir)
+    try:
+        if args.detect:
+            goal0, _ = load_plan(root)
+            name = tcs.detect_toolchain(root, override=cfg.language or None, goal=goal0 or (args.prompt or ""))
+            print(tcs.toolchain_banner(root, name, cfg.build_cmd))
+            return 0
 
-    if args.plan_only:
-        return
+        if args.check_only or args.sync_status:
+            goal0, tasks0 = load_plan(root)
+            name = tcs.detect_toolchain(root, override=cfg.language or None, goal=goal0)
+            res = tcs.run_build(root, name, cfg.build_cmd)
+            print(f"toolchain={name} ok={res.ok} steps={res.steps}")
+            if not res.ok:
+                diags = tcs.parse_diagnostics(res.output, root)
+                grouped = tcs.group_diagnostics(diags, name, root, res.output)
+                print(res.output[-2500:])
+                print("--- mapped diagnostics ---")
+                for f, v in grouped.items():
+                    print(f"{f}: {len(v)} item(s); first: {v[0].splitlines()[0][:160]}")
+            if args.sync_status and tasks0:
+                n = reconcile_tasks(root, tasks0, build_ok=res.ok)
+                save_plan(goal0, tasks0, output_dir=root)
+                print(f"synced {n} task state(s); {render_progress(tasks0)}")
+            return 0 if res.ok else 1
 
-    ok = execute_tasks(
-        goal,
-        tasks,
-        max_tokens=args.max_tokens,
-        max_tasks=args.max_tasks,
-        reasoning_effort=args.reasoning_effort,
-        output_dir=args.output_dir,
-        abort_ctrl=abort_ctrl,
-        halt_on_failure=not args.continue_on_error,
-        auto_repair=not args.no_auto_repair,
-        max_repairs=args.max_repairs,
-    )
-    log(f"Finished ({'OK' if ok else 'STOPPED'}) {render_progress(tasks)}", args.output_dir)
+        if args.repair_only:
+            goal, tasks = load_plan(root)
+            ok = repair_failed_builds(ctx, goal or "Fix the build errors.", tasks or None)
+            ctx.log(f"Repair finished ({'OK' if ok else 'FAILED'})")
+            return 0 if ok else 1
+
+        if args.resume and os.path.exists(project_paths(root)["plan"]):
+            goal, tasks = load_plan(root)
+            if args.rebuild_contract:
+                ensure_contract(ctx, goal, force=True)
+        else:
+            goal = args.prompt
+            if args.prompt_file:
+                with open(args.prompt_file, "r", encoding="utf-8") as f:
+                    goal = f.read().strip()
+            if not goal:
+                goal = input("Enter build prompt: ").strip()
+            if not goal:
+                sys.exit("No prompt provided.")
+            if args.rebuild_contract:
+                ensure_contract(ctx, goal, force=True)
+            tasks = create_plan(ctx, goal)
+        if args.plan_only:
+            return 0
+        ok = execute_tasks(ctx, goal, tasks)
+        ctx.log(f"Finished ({'OK' if ok else 'STOPPED'}) {render_progress(tasks)}")
+        return 0 if ok else 1
+    except KeyboardInterrupt:
+        abort.abort()
+        ctx.log("Interrupted (Ctrl+C): aborting active request.")
+        return 130
+    except GenerationAborted:
+        ctx.log("Aborted.")
+        return 130
+    except (ServerOOMError, ServerUnavailableError) as e:
+        ctx.log(f"SERVER PROBLEM: {e}")
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

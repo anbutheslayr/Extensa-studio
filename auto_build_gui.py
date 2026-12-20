@@ -6,6 +6,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import auto_build as ab
+import toolchains as tcs
+
+LANGUAGE_CHOICES = ["auto", "c", "c++", "cmake", "python", "typescript", "javascript", "rust", "go", "java", "gradle", "kotlin", "csharp", "shell", "sql"]
 
 UI_STATE_FILE = ".autobuild_ui.json"
 
@@ -35,6 +38,7 @@ class AutoBuildGUI(tk.Tk):
         self.events: queue.Queue = queue.Queue()
         self.abort_ctrl = ab.AbortController()
         self.worker: threading.Thread | None = None
+        self.busy = False
         self.tasks: list[dict] = []
         self.current_goal: str = ""
 
@@ -127,6 +131,18 @@ class AutoBuildGUI(tk.Tk):
         ttk.Button(cfg, text="Load Dir", command=self._reload_workspace).grid(row=1, column=9, padx=(6, 0), pady=(8, 0))
         ttk.Button(cfg, text="Open Dir", command=self._open_output_dir).grid(row=1, column=10, columnspan=2, padx=(6, 0), pady=(8, 0))
 
+        ttk.Label(cfg, text="Language:").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        self.lang_var = tk.StringVar(value="auto")
+        ttk.Combobox(cfg, textvariable=self.lang_var, values=LANGUAGE_CHOICES, width=12).grid(row=2, column=1, padx=(4, 10), pady=(8, 0), sticky="w")
+        ttk.Label(cfg, text="Build cmd:").grid(row=2, column=2, sticky="w", pady=(8, 0))
+        self.build_cmd_var = tk.StringVar()
+        ttk.Entry(cfg, textvariable=self.build_cmd_var).grid(row=2, column=3, columnspan=5, padx=(4, 10), pady=(8, 0), sticky="ew")
+        ttk.Label(cfg, text="Server start:").grid(row=2, column=8, sticky="w", pady=(8, 0))
+        self.server_start_var = tk.StringVar()
+        ttk.Entry(cfg, textvariable=self.server_start_var).grid(row=2, column=9, columnspan=3, padx=(4, 0), pady=(8, 0), sticky="ew")
+        self.toolchain_var = tk.StringVar(value="toolchain: (not detected)")
+        ttk.Label(cfg, textvariable=self.toolchain_var, style="Muted.TLabel").grid(row=3, column=0, columnspan=12, sticky="w", pady=(6, 0))
+
         goal_card = ttk.LabelFrame(self, text="Project Goal / Spec", padding=10)
         goal_card.pack(fill="x", padx=14, pady=(0, 8))
         self.prompt_text = self._make_editor(goal_card, height=4)
@@ -147,7 +163,7 @@ class AutoBuildGUI(tk.Tk):
         self.stop_btn.pack(side="left")
         self.repair_btn = ttk.Button(btns, text="Auto-Repair", command=self._start_auto_repair)
         self.repair_btn.pack(side="right")
-        ttk.Button(btns, text="Syntax Check", command=self._start_syntax_check).pack(side="right", padx=(0, 6))
+        ttk.Button(btns, text="Build Check", command=self._start_syntax_check).pack(side="right", padx=(0, 6))
         ttk.Button(btns, text="Export Log", command=self._export_log).pack(side="right", padx=(0, 6))
 
         opts = ttk.Frame(goal_card)
@@ -158,11 +174,11 @@ class AutoBuildGUI(tk.Tk):
         ttk.Checkbutton(opts, text="Clear per file", variable=self.clear_thoughts_var).pack(side="left", padx=(12, 0))
         self.halt_on_fail_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text="Strict coherence (stop on failure)", variable=self.halt_on_fail_var).pack(side="left", padx=(12, 0))
-        self.auto_repair_var = tk.BooleanVar(value=ab.AUTO_REPAIR_ON_BUILD_FAIL)
+        self.auto_repair_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text="Auto-repair compile errors", variable=self.auto_repair_var).pack(side="left", padx=(12, 0))
-        self.auto_restart_var = tk.BooleanVar(value=ab.AUTO_RESTART_ON_OOM)
+        self.auto_restart_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text="Auto-restart on OOM", variable=self.auto_restart_var).pack(side="left", padx=(12, 0))
-        ttk.Label(opts, text="Auto-escalate: +1536 tok x3 on finish=length", style="Muted.TLabel").pack(side="right")
+        ttk.Label(opts, text="Tokens escalate only on finish=length (never on OOM)", style="Muted.TLabel").pack(side="right")
 
         prog = ttk.Frame(self, padding=(14, 0, 14, 8))
         prog.pack(fill="x")
@@ -186,6 +202,7 @@ class AutoBuildGUI(tk.Tk):
         ttk.Button(q_bar, text="Refresh", command=self._reload_workspace).pack(side="left", padx=2)
         ttk.Button(q_bar, text="Reset Selected", command=self._reset_selected).pack(side="left", padx=2)
         ttk.Button(q_bar, text="Retry Failed", command=self._retry_failed).pack(side="left", padx=2)
+        ttk.Button(q_bar, text="Sync From Disk", command=self._sync_from_disk).pack(side="left", padx=2)
         ttk.Button(q_bar, text="Up", command=lambda: self._move_selected(-1)).pack(side="left", padx=(10, 2))
         ttk.Button(q_bar, text="Down", command=lambda: self._move_selected(1)).pack(side="left", padx=2)
         self.queue_summary_var = tk.StringVar(value="0 / 0 done")
@@ -195,17 +212,20 @@ class AutoBuildGUI(tk.Tk):
         q_split.pack(fill="both", expand=True)
 
         tree_wrap = ttk.Frame(q_split)
-        cols = ("status", "path", "ctx")
+        cols = ("status", "path", "disk", "ctx")
         self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=8, selectmode="browse")
         self.tree.heading("status", text="Status")
         self.tree.heading("path", text="File")
+        self.tree.heading("disk", text="On disk")
         self.tree.heading("ctx", text="Context")
         self.tree.column("status", width=85, minwidth=70, anchor="center", stretch=False)
         self.tree.column("path", width=240, minwidth=140, stretch=True)
-        self.tree.column("ctx", width=260, minwidth=140, stretch=True)
+        self.tree.column("disk", width=80, minwidth=60, anchor="e", stretch=False)
+        self.tree.column("ctx", width=240, minwidth=140, stretch=True)
         self.tree.tag_configure("done", foreground=THEME["ok"])
         self.tree.tag_configure("failed", foreground=THEME["err"])
         self.tree.tag_configure("pending", foreground=THEME["text"])
+        self.tree.tag_configure("building", foreground=THEME["warn"])
         self.tree.bind("<<TreeviewSelect>>", self._on_task_select)
 
         vsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
@@ -307,8 +327,11 @@ class AutoBuildGUI(tk.Tk):
             self.show_thoughts_var.set(bool(st.get("show_thoughts", True)))
             self.clear_thoughts_var.set(bool(st.get("clear_thoughts", True)))
             self.halt_on_fail_var.set(bool(st.get("halt_on_fail", True)))
-            self.auto_repair_var.set(bool(st.get("auto_repair", ab.AUTO_REPAIR_ON_BUILD_FAIL)))
-            self.auto_restart_var.set(bool(st.get("auto_restart", ab.AUTO_RESTART_ON_OOM)))
+            self.auto_repair_var.set(bool(st.get("auto_repair", True)))
+            self.auto_restart_var.set(bool(st.get("auto_restart", True)))
+            self.lang_var.set(st.get("language", "auto") or "auto")
+            self.build_cmd_var.set(st.get("build_cmd", ""))
+            self.server_start_var.set(st.get("server_start", ""))
         except Exception:
             pass
 
@@ -329,6 +352,9 @@ class AutoBuildGUI(tk.Tk):
                         "halt_on_fail": self.halt_on_fail_var.get(),
                         "auto_repair": self.auto_repair_var.get(),
                         "auto_restart": self.auto_restart_var.get(),
+                        "language": self.lang_var.get(),
+                        "build_cmd": self.build_cmd_var.get().strip(),
+                        "server_start": self.server_start_var.get().strip(),
                     },
                     f,
                     indent=2,
@@ -339,8 +365,12 @@ class AutoBuildGUI(tk.Tk):
     def _reload_workspace(self) -> None:
         out = self._out_dir()
         goal, tasks = ab.load_plan(out)
+        if self.busy:
+            return
+        ab.reconcile_tasks(os.path.abspath(out), tasks)   # never show "done" for files that are gone
         self.current_goal = goal
         self.tasks = tasks
+        self._detect_toolchain(out, goal)
         if goal and not self.prompt_text.get("1.0", "end").strip():
             self.prompt_text.delete("1.0", "end")
             self.prompt_text.insert("1.0", goal)
@@ -390,8 +420,11 @@ class AutoBuildGUI(tk.Tk):
             ctx = ", ".join(t.get("context_files", []))
             if q and q not in path.lower() and q not in st.lower() and q not in ctx.lower():
                 continue
-            tag = st if st in ("done", "failed") else "pending"
-            self.tree.insert("", "end", values=(st, path, ctx), tags=(tag,))
+            tag = st if st in ("done", "failed", "building") else "pending"
+            fp = os.path.join(self._out_dir(), path)
+            disk = f"{os.path.getsize(fp):,} B" if os.path.isfile(fp) else "-"
+            label = st + (f" (+{t['repairs']}fix)" if t.get("repairs") else "")
+            self.tree.insert("", "end", values=(label, path, disk, ctx), tags=(tag,))
         total = len(self.tasks)
         self.progress["value"] = (done / total * 100) if total else 0
         self.queue_summary_var.set(f"{done} / {total} done")
@@ -424,6 +457,8 @@ class AutoBuildGUI(tk.Tk):
         self.inspector_ctx_var.set(", ".join(t.get("context_files", [])))
 
     def _save_task_edit(self) -> None:
+        if self.busy:
+            return
         idx = self._selected_idx()
         if idx is None:
             return
@@ -435,6 +470,8 @@ class AutoBuildGUI(tk.Tk):
         self._append_log(f"Updated task {self.tasks[idx]['path']}")
 
     def _reset_selected(self) -> None:
+        if self.busy:
+            return
         idx = self._selected_idx()
         if idx is None:
             return
@@ -443,6 +480,8 @@ class AutoBuildGUI(tk.Tk):
         self._refresh_tree()
 
     def _retry_failed(self) -> None:
+        if self.busy:
+            return
         changed = 0
         for t in self.tasks:
             if t.get("status") == "failed":
@@ -454,6 +493,8 @@ class AutoBuildGUI(tk.Tk):
             self._append_log(f"Reset {changed} failed task(s) to pending.")
 
     def _move_selected(self, delta: int) -> None:
+        if self.busy:
+            return
         idx = self._selected_idx()
         if idx is None:
             return
@@ -482,322 +523,225 @@ class AutoBuildGUI(tk.Tk):
         self.thought_text.see("end")
         self.thought_text.configure(state="disabled")
 
-    def _cfg(self) -> tuple[str, str, str, int, int, int, str]:
+    def _snapshot_cfg(self) -> "ab.BuildConfig":
+        """Immutable per-run config built from the widgets. NO module globals are touched."""
         self._save_ui_state()
-        ab.AUTO_RESTART_ON_OOM = bool(self.auto_restart_var.get())
-        ab.AUTO_REPAIR_ON_BUILD_FAIL = bool(self.auto_repair_var.get())
-        return (
-            self.url_var.get().strip() or ab.API_URL,
-            self.model_var.get().strip() or ab.MODEL,
-            self.effort_var.get() or "default",
-            int(self.max_tasks_var.get()),
-            int(self.max_tokens_var.get()),
-            int(self.max_repairs_var.get()),
-            self._out_dir(),
+        lang = self.lang_var.get().strip()
+        return ab.BuildConfig(
+            output_dir=self._out_dir(),
+            api_url=self.url_var.get().strip() or ab.API_URL,
+            model=self.model_var.get().strip() or ab.MODEL,
+            reasoning_effort=self.effort_var.get() or "default",
+            max_tasks=int(self.max_tasks_var.get()),
+            max_tokens=int(self.max_tokens_var.get()),
+            max_repairs=int(self.max_repairs_var.get()),
+            language="" if lang in ("", "auto") else lang,
+            build_cmd=self.build_cmd_var.get().strip(),
+            auto_repair=bool(self.auto_repair_var.get()),
+            halt_on_failure=bool(self.halt_on_fail_var.get()),
+            auto_restart=bool(self.auto_restart_var.get()),
+            server_start=self.server_start_var.get().strip(),
         )
 
+    def _make_ctx(self, cfg: "ab.BuildConfig") -> "ab.RunContext":
+        ev = self.events
+        cb = ab.Callbacks(
+            log=lambda m: ev.put(("log", m)),
+            status=lambda m: ev.put(("status", m)),
+            thought=lambda t: ev.put(("thought", t)),
+            chunk=lambda chars, el, tok: ev.put(("telemetry", (chars, el, tok))),
+            retry=lambda att, tot, old, new: ev.put(("telemetry", (0, 0.0, new))),
+            tasks=lambda snap: ev.put(("plan_done", snap)),
+            toolchain=lambda name, banner: ev.put(("toolchain", banner)),
+            new_file=lambda label: ev.put(("new_file", label)),
+        )
+        return ab.RunContext(cfg, abort=self.abort_ctrl, cb=cb)
+
+    def _detect_toolchain(self, out: str, goal: str = "") -> None:
+        try:
+            lang = self.lang_var.get().strip()
+            name = tcs.detect_toolchain(os.path.abspath(out), override=None if lang in ("", "auto") else lang, goal=goal or self.current_goal)
+            self.toolchain_var.set("toolchain: " + tcs.toolchain_banner(os.path.abspath(out), name, self.build_cmd_var.get().strip()))
+        except Exception:
+            pass
+
     def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
         state = "disabled" if busy else "normal"
-        self.contract_btn.configure(state=state)
-        self.plan_btn.configure(state=state)
-        self.run_btn.configure(state=state)
-        self.force_btn.configure(state=state)
-        self.repair_btn.configure(state=state)
+        for b in (self.contract_btn, self.plan_btn, self.run_btn, self.force_btn, self.repair_btn):
+            b.configure(state=state)
         self.stop_btn.configure(state="normal" if busy else "disabled")
 
     def _abort_now(self) -> None:
+        if not self.busy:
+            return
         self.abort_ctrl.abort()
         self.status_var.set("Aborting active request...")
-        self._append_log("Abort signal sent — closing active stream.")
+        self._append_log("Abort signal sent - shutting down the active stream (reader thread closes it).")
+
+    def _launch(self, target, *args) -> None:
+        if self.busy:
+            return
+        self.abort_ctrl.reset()
+        self._set_busy(True)
+        self.worker = threading.Thread(target=self._guarded, args=(target, *args), daemon=True)
+        self.worker.start()
+
+    def _guarded(self, target, *args) -> None:
+        """Runs a worker, translating every outcome into events; always releases the busy state."""
+        try:
+            target(*args)
+        except ab.GenerationAborted:
+            self.events.put(("log", "Aborted by user."))
+            self.events.put(("status", "Aborted"))
+        except (ab.ServerOOMError, ab.ServerUnavailableError) as e:
+            self.events.put(("error", f"Server problem: {e}"))
+        except Exception as e:
+            self.events.put(("error", f"{type(e).__name__}: {e}"))
+        finally:
+            self.events.put(("reload_tasks", None))
+            self.events.put(("done", None))
+
+    def _goal(self) -> str:
+        return self.prompt_text.get("1.0", "end").strip() or self.current_goal
 
     def _start_contract(self) -> None:
-        goal = self.prompt_text.get("1.0", "end").strip() or self.current_goal
+        goal = self._goal()
         if not goal:
             messagebox.showwarning("Missing prompt", "Enter a project goal first.")
             return
-        api_url, model, effort, max_tasks, max_tokens, _max_repairs, out_dir = self._cfg()
+        cfg = self._snapshot_cfg()
         self.current_goal = goal
-        self.abort_ctrl.reset()
-        self._set_busy(True)
         if self.clear_thoughts_var.get():
-            self.events.put(("clear_thoughts", None))
-        self.worker = threading.Thread(target=self._contract_worker, args=(goal, max_tasks, max_tokens, api_url, model, effort, out_dir), daemon=True)
-        self.worker.start()
+            self._clear_thoughts()
+        self._launch(self._contract_worker, goal, cfg)
 
-    def _contract_worker(self, goal, max_tasks, max_tokens, api_url, model, effort, out_dir) -> None:
-        try:
-            ab.ensure_contract(
-                goal,
-                max_tasks=max_tasks,
-                api_url=api_url,
-                model=model,
-                max_tokens=max_tokens,
-                reasoning_effort=effort,
-                on_thought=lambda t: self.events.put(("thought", t)),
-                abort_ctrl=self.abort_ctrl,
-                force=True,
-                output_dir=out_dir,
-            )
-            self.events.put(("contract_reload", None))
-            self.events.put(("status", "Contract ready"))
-        except ab.GenerationAborted:
-            self.events.put(("log", "Contract generation aborted."))
-            self.events.put(("status", "Aborted"))
-        except Exception as e:
-            self.events.put(("error", f"Contract error: {e}"))
-        finally:
-            self.events.put(("done", None))
+    def _contract_worker(self, goal, cfg) -> None:
+        ctx = self._make_ctx(cfg)
+        ab.ensure_contract(ctx, goal, force=True)
+        self.events.put(("contract_reload", None))
+        self.events.put(("status", "Contract ready"))
 
     def _start_plan(self) -> None:
-        goal = self.prompt_text.get("1.0", "end").strip()
+        goal = self._goal()
         if not goal:
             messagebox.showwarning("Missing prompt", "Enter a project goal first.")
             return
-        api_url, model, effort, max_tasks, max_tokens, _max_repairs, out_dir = self._cfg()
+        cfg = self._snapshot_cfg()
         self.current_goal = goal
-        self.abort_ctrl.reset()
-        self._set_busy(True)
         if self.clear_thoughts_var.get():
-            self.events.put(("clear_thoughts", None))
-        self.worker = threading.Thread(target=self._plan_worker, args=(goal, max_tasks, max_tokens, api_url, model, effort, out_dir), daemon=True)
-        self.worker.start()
+            self._clear_thoughts()
+        self._launch(self._plan_worker, goal, cfg)
 
-    def _plan_worker(self, goal, max_tasks, max_tokens, api_url, model, effort, out_dir) -> None:
-        try:
-            tasks = ab.plan_tasks_synced(
-                goal,
-                max_tasks=max_tasks,
-                api_url=api_url,
-                model=model,
-                max_tokens=max_tokens,
-                reasoning_effort=effort,
-                on_thought=lambda t: self.events.put(("thought", t)),
-                stream=True,
-                abort_ctrl=self.abort_ctrl,
-                output_dir=out_dir,
-            )
-            ab.save_plan(goal, tasks, output_dir=out_dir)
-            self.events.put(("contract_reload", None))
-            self.events.put(("plan_done", tasks))
-            self.events.put(("status", f"Planned {len(tasks)} coherent tasks"))
-        except ab.GenerationAborted:
-            self.events.put(("log", "Planning aborted."))
-            self.events.put(("status", "Aborted"))
-        except Exception as e:
-            self.events.put(("error", f"Planning error: {e}"))
-        finally:
-            self.events.put(("done", None))
+    def _plan_worker(self, goal, cfg) -> None:
+        ctx = self._make_ctx(cfg)
+        tasks = ab.create_plan(ctx, goal)
+        self.events.put(("contract_reload", None))
+        self.events.put(("status", f"Planned {len(tasks)} coherent tasks"))
 
     def _start_build(self, force_continue: bool = False) -> None:
-        goal = self.prompt_text.get("1.0", "end").strip() or self.current_goal
+        goal = self._goal()
         if not goal:
             messagebox.showwarning("Missing prompt", "Enter a project goal or load a plan first.")
             return
-        api_url, model, effort, max_tasks, max_tokens, max_repairs, out_dir = self._cfg()
+        cfg = self._snapshot_cfg()
+        if force_continue:
+            cfg.halt_on_failure = False
         self.current_goal = goal
-        self.abort_ctrl.reset()
-        self._set_busy(True)
-        halt = False if force_continue else self.halt_on_fail_var.get()
-        self.worker = threading.Thread(
-            target=self._build_worker,
-            args=(goal, max_tasks, max_tokens, max_repairs, api_url, model, effort, out_dir, halt),
-            daemon=True,
-        )
-        self.worker.start()
+        tasks = [dict(t) for t in self.tasks]          # the worker owns its own copy; GUI gets snapshots via events
+        self._launch(self._build_worker, goal, cfg, tasks)
 
-    def _build_worker(self, goal, max_tasks, max_tokens, max_repairs, api_url, model, effort, out_dir, halt_on_fail) -> None:
-        paths = ab.project_paths(out_dir)
-        os.makedirs(paths["root"], exist_ok=True)
-        try:
-            if not self.tasks:
-                self.events.put(("status", "Planning coherent task queue..."))
-                self.tasks = ab.plan_tasks_synced(
-                    goal,
-                    max_tasks=max_tasks,
-                    api_url=api_url,
-                    model=model,
-                    max_tokens=max_tokens,
-                    reasoning_effort=effort,
-                    on_thought=lambda t: self.events.put(("thought", t)),
-                    stream=True,
-                    abort_ctrl=self.abort_ctrl,
-                    output_dir=out_dir,
-                )
-                ab.save_plan(goal, self.tasks, output_dir=out_dir)
-                self.events.put(("contract_reload", None))
-                self.events.put(("plan_done", self.tasks))
-
-            contract_text = ab.ensure_contract(
-                goal,
-                max_tasks=max_tasks,
-                api_url=api_url,
-                model=model,
-                max_tokens=max_tokens,
-                reasoning_effort=effort,
-                on_thought=lambda t: self.events.put(("thought", t)),
-                abort_ctrl=self.abort_ctrl,
-                force=False,
-                output_dir=out_dir,
-            )
-
-            system_prompt = (
-                "You are an expert systems developer. Follow BUILD_CONTRACT strictly. "
-                "Output ONLY the complete file inside a single fenced code block. "
-                "Keep every type, struct field, and function signature compatible with context files."
-            )
-            total = len(self.tasks)
-            all_ok = True
-            for idx, task in enumerate(self.tasks, 1):
-                if self.abort_ctrl.is_aborted:
-                    self.events.put(("log", "Build aborted by user."))
-                    self.events.put(("status", "Aborted"))
-                    return
-
-                rel_path = task["path"]
-                full_path = os.path.join(paths["root"], rel_path)
-                if (
-                    task.get("status") == "done"
-                    and os.path.exists(full_path)
-                    and os.path.getsize(full_path) >= ab.MIN_OUTPUT_CHARS
-                ):
-                    ab.update_symbols_manifest(out_dir, rel_path)
-                    self.events.put(("log", f"[{idx}/{total}] SKIP {rel_path}"))
-                    continue
-
-                if self.clear_thoughts_var.get():
-                    self.events.put(("clear_thoughts", None))
-                self.events.put(("thought", f"\n--- [{idx}/{total}] {rel_path} ---\n"))
-                self.events.put(("status", f"[{idx}/{total}] Building {rel_path} (tokens={max_tokens})..."))
-                self.events.put(("log", f"[{idx}/{total}] BUILD {rel_path}"))
-                os.makedirs(os.path.dirname(full_path) or paths["root"], exist_ok=True)
-
-                ctx_blob = ab.build_context_blob(task.get("context_files", []), contract_text, output_dir=out_dir)
-                user_prompt = f"Project goal: {goal[:1500]}\nTarget file: {rel_path}\nTask: {task['prompt']}\n{ctx_blob}"
-
-                def on_chunk(chars, elapsed, i=idx, p=rel_path, tok=max_tokens):
-                    self.events.put(("telemetry", (chars, elapsed, tok)))
-                    self.events.put(("status", f"[{i}/{total}] {p} - {chars} chars ({elapsed:.1f}s)"))
-
-                def on_retry(att, total_att, old_t, new_t, i=idx, p=rel_path):
-                    self.events.put(("telemetry", (0, 0.0, new_t)))
-                    self.events.put(("log", f"[{i}/{total}] {p} length-retry {att}/{total_att}: {old_t} -> {new_t} tokens"))
-
-                try:
-                    code, used_tokens = ab.generate_file_with_length_escalation(
-                        system_prompt,
-                        user_prompt,
-                        base_max_tokens=max_tokens,
-                        api_url=api_url,
-                        model=model,
-                        reasoning_effort=effort,
-                        on_chunk=on_chunk,
-                        on_thought=lambda t: self.events.put(("thought", t)),
-                        on_retry=on_retry,
-                        abort_ctrl=self.abort_ctrl,
-                        output_dir=out_dir,
-                    )
-                    with open(full_path, "w", encoding="utf-8") as f:
-                        f.write(code)
-                    ab.update_symbols_manifest(out_dir, rel_path)
-                    task["status"] = "done"
-                    ab.save_plan(goal, self.tasks, output_dir=out_dir)
-                    self.events.put(("plan_done", self.tasks))
-                    self.events.put(("log", f"[{idx}/{total}] DONE {rel_path} ({len(code)}B, tokens={used_tokens})"))
-                except ab.GenerationAborted:
-                    ab.save_plan(goal, self.tasks, output_dir=out_dir)
-                    self.events.put(("log", f"Aborted during {rel_path}."))
-                    self.events.put(("status", "Aborted"))
-                    return
-                except Exception as file_err:
-                    task["status"] = "failed"
-                    all_ok = False
-                    ab.save_plan(goal, self.tasks, output_dir=out_dir)
-                    self.events.put(("plan_done", self.tasks))
-                    self.events.put(("log", f"[{idx}/{total}] FAIL {rel_path}: {file_err}"))
-                    if halt_on_fail:
-                        self.events.put(("error", f"Halted at {rel_path} to keep queue coherent."))
-                        return
-
-            if self.auto_repair_var.get() and max_repairs > 0 and not self.abort_ctrl.is_aborted:
-                self.events.put(("status", f"Running autonomous compile/repair (up to {max_repairs} passes)..."))
-                self.events.put(("log", f"[auto-repair] Starting build/repair loop ({max_repairs} max passes)."))
-                rep_ok = ab.repair_failed_builds(
-                    goal=goal,
-                    tasks=self.tasks,
-                    max_repairs=max_repairs,
-                    max_tokens=max_tokens,
-                    api_url=api_url,
-                    model=model,
-                    reasoning_effort=effort,
-                    output_dir=out_dir,
-                    abort_ctrl=self.abort_ctrl,
-                )
-                self.events.put(("plan_done", self.tasks))
-                self.events.put(("status", "Queue & build OK" if (all_ok and rep_ok) else "Completed with build/repair errors"))
-            else:
-                self.events.put(("status", "Queue complete"))
-        except ab.GenerationAborted:
-            self.events.put(("log", "Build aborted."))
+    def _build_worker(self, goal, cfg, tasks) -> None:
+        ctx = self._make_ctx(cfg)
+        if not tasks:
+            self.events.put(("status", "Planning coherent task queue..."))
+            tasks = ab.create_plan(ctx, goal)
+            self.events.put(("contract_reload", None))
+        else:
+            ab.save_plan(goal, tasks, output_dir=cfg.output_dir)
+        ok = ab.execute_tasks(ctx, goal, tasks)        # <- the exact same loop the CLI runs
+        self.events.put(("contract_reload", None))
+        if self.abort_ctrl.is_aborted:
             self.events.put(("status", "Aborted"))
-        except Exception as e:
-            self.events.put(("error", f"Build error: {e}"))
-        finally:
-            self.events.put(("done", None))
+        else:
+            self.events.put(("status", "Queue & build OK" if ok else "Finished with errors - see log"))
 
     def _start_auto_repair(self) -> None:
-        goal = self.prompt_text.get("1.0", "end").strip() or self.current_goal or "Fix C11 build errors."
-        api_url, model, effort, _max_tasks, max_tokens, max_repairs, out_dir = self._cfg()
+        goal = self._goal() or "Fix the build errors."
+        cfg = self._snapshot_cfg()
+        if cfg.max_repairs <= 0:
+            cfg.max_repairs = 1
         self.current_goal = goal
-        self.abort_ctrl.reset()
-        self._set_busy(True)
-        self.status_var.set(f"Auto-repairing (up to {max_repairs} passes)...")
-        self.worker = threading.Thread(
-            target=self._repair_worker,
-            args=(goal, max_repairs, max_tokens, api_url, model, effort, out_dir),
-            daemon=True,
-        )
-        self.worker.start()
+        self.status_var.set(f"Auto-repairing (up to {cfg.max_repairs} passes)...")
+        self._launch(self._repair_worker, goal, cfg, [dict(t) for t in self.tasks])
 
-    def _repair_worker(self, goal, max_repairs, max_tokens, api_url, model, effort, out_dir) -> None:
-        try:
-            ok = ab.repair_failed_builds(
-                goal=goal,
-                tasks=self.tasks,
-                max_repairs=max_repairs,
-                max_tokens=max_tokens,
-                api_url=api_url,
-                model=model,
-                reasoning_effort=effort,
-                output_dir=out_dir,
-                abort_ctrl=self.abort_ctrl,
-            )
-            self.events.put(("plan_done", self.tasks))
-            self.events.put(("log", f"[auto-repair] {'SUCCEEDED' if ok else 'FAILED'}"))
-            self.events.put(("status", "Auto-repair OK" if ok else "Auto-repair finished with errors"))
-        except ab.GenerationAborted:
-            self.events.put(("log", "Auto-repair aborted."))
-            self.events.put(("status", "Aborted"))
-        except Exception as e:
-            self.events.put(("error", f"Auto-repair error: {e}"))
-        finally:
-            self.events.put(("done", None))
+    def _repair_worker(self, goal, cfg, tasks) -> None:
+        ctx = self._make_ctx(cfg)
+        ok = ab.repair_failed_builds(ctx, goal, tasks or None)
+        ctx.log(f"[auto-repair] {'SUCCEEDED' if ok else 'FAILED'}")
+        arts = ab.collect_artifacts(ctx.root)
+        if arts:
+            ctx.log("[artifacts] " + ", ".join(arts))
+        self.events.put(("status", "Auto-repair OK" if ok else "Auto-repair finished with errors"))
 
     def _start_syntax_check(self) -> None:
-        out_dir = self._out_dir()
-        self.status_var.set("Running syntax check...")
-        threading.Thread(target=self._syntax_worker, args=(out_dir,), daemon=True).start()
+        if self.busy:
+            return
+        cfg = self._snapshot_cfg()
+        self.status_var.set("Running build check...")
+        threading.Thread(target=self._syntax_worker, args=(cfg, self.current_goal), daemon=True).start()
 
-    def _syntax_worker(self, out_dir: str) -> None:
-        ok, output = ab.run_compile_check(out_dir)
-        self.events.put(("log", f"[SYNTAX {'OK' if ok else 'FAIL'}]\n{output}"))
-        self.events.put(("status", "Syntax OK" if ok else "Syntax errors found"))
+    def _syntax_worker(self, cfg, goal) -> None:
+        name = tcs.detect_toolchain(os.path.abspath(cfg.output_dir), override=cfg.language or None, goal=goal)
+        res = tcs.run_build(os.path.abspath(cfg.output_dir), name, cfg.build_cmd)
+        text = f"[BUILD CHECK {'OK' if res.ok else 'FAIL'}] toolchain={name}\n{res.output[-3000:]}"
+        if not res.ok:
+            diags = tcs.parse_diagnostics(res.output, os.path.abspath(cfg.output_dir))
+            grouped = tcs.group_diagnostics(diags, name, os.path.abspath(cfg.output_dir), res.output)
+            text += "\n[mapped to files] " + (", ".join(f"{f} ({len(v)})" for f, v in grouped.items()) or "none")
+        self.events.put(("log", text))
+        self.events.put(("status", "Build OK" if res.ok else "Build errors found"))
+
+    def _sync_from_disk(self) -> None:
+        if self.busy:
+            return
+        cfg = self._snapshot_cfg()
+        tasks = [dict(t) for t in self.tasks]
+        goal = self._goal()
+
+        def work() -> None:
+            name = tcs.detect_toolchain(os.path.abspath(cfg.output_dir), override=cfg.language or None, goal=goal)
+            res = tcs.run_build(os.path.abspath(cfg.output_dir), name, cfg.build_cmd)
+            n = ab.reconcile_tasks(os.path.abspath(cfg.output_dir), tasks, build_ok=res.ok)
+            ab.save_plan(goal, tasks, output_dir=cfg.output_dir)
+            self.events.put(("plan_done", tasks))
+            self.events.put(("log", f"Synced {n} task state(s) from disk (build {'OK' if res.ok else 'FAILING'})."))
+            self.events.put(("status", f"Synced: {ab.render_progress(tasks)}"))
+
+        self.status_var.set("Syncing status from disk (runs the build)...")
+        threading.Thread(target=work, daemon=True).start()
 
     def _poll_events(self) -> None:
-        while not self.events.empty():
-            kind, payload = self.events.get_nowait()
+        for _ in range(400):                      # bounded per tick so the UI never starves
+            try:
+                kind, payload = self.events.get_nowait()
+            except queue.Empty:
+                break
             if kind == "plan_done":
                 self.tasks = payload
                 self._refresh_tree()
+            elif kind == "toolchain":
+                self.toolchain_var.set("toolchain: " + payload)
+            elif kind == "new_file":
+                if self.clear_thoughts_var.get():
+                    self._clear_thoughts()
+                self._append_thought(f"\n--- {payload} ---\n")
+            elif kind == "reload_tasks":
+                goal, tasks = ab.load_plan(self._out_dir())
+                if tasks:
+                    ab.reconcile_tasks(os.path.abspath(self._out_dir()), tasks)
+                    self.tasks = tasks
+                    self._refresh_tree()
             elif kind == "contract_reload":
                 self._load_contract_editor()
             elif kind == "log":
