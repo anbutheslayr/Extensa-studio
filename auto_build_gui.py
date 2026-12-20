@@ -2,6 +2,7 @@ import json
 import os
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -41,6 +42,13 @@ class AutoBuildGUI(tk.Tk):
         self.busy = False
         self.tasks: list[dict] = []
         self.current_goal: str = ""
+        self._run_t0: float = 0.0
+        self._phase_t0: float = 0.0
+        self._phase: str = ""
+        self._base_status: str = "Idle"
+        self._last_chars: int = 0
+        self._last_stream_el: float = 0.0
+        self._last_tok: str | int = "--"
 
         self._apply_theme()
         self._build_ui()
@@ -122,7 +130,7 @@ class AutoBuildGUI(tk.Tk):
 
         ttk.Label(cfg, text="Repairs:").grid(row=0, column=10, sticky="w")
         self.max_repairs_var = tk.IntVar(value=ab.MAX_REPAIR_PASSES)
-        ttk.Spinbox(cfg, from_=0, to=8, textvariable=self.max_repairs_var, width=4).grid(row=0, column=11, padx=(4, 0))
+        ttk.Spinbox(cfg, from_=0, to=50, textvariable=self.max_repairs_var, width=4).grid(row=0, column=11, padx=(4, 0))
 
         ttk.Label(cfg, text="Output Dir:").grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.out_dir_var = tk.StringVar(value=os.path.abspath(ab.DEFAULT_OUTPUT_DIR))
@@ -178,6 +186,8 @@ class AutoBuildGUI(tk.Tk):
         ttk.Checkbutton(opts, text="Auto-repair compile errors", variable=self.auto_repair_var).pack(side="left", padx=(12, 0))
         self.auto_restart_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text="Auto-restart on OOM", variable=self.auto_restart_var).pack(side="left", padx=(12, 0))
+        self.autonomous_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opts, text="Fix until built (autonomous)", variable=self.autonomous_var).pack(side="left", padx=(12, 0))
         ttk.Label(opts, text="Tokens escalate only on finish=length (never on OOM)", style="Muted.TLabel").pack(side="right")
 
         prog = ttk.Frame(self, padding=(14, 0, 14, 8))
@@ -329,6 +339,7 @@ class AutoBuildGUI(tk.Tk):
             self.halt_on_fail_var.set(bool(st.get("halt_on_fail", True)))
             self.auto_repair_var.set(bool(st.get("auto_repair", True)))
             self.auto_restart_var.set(bool(st.get("auto_restart", True)))
+            self.autonomous_var.set(bool(st.get("autonomous", True)))
             self.lang_var.set(st.get("language", "auto") or "auto")
             self.build_cmd_var.set(st.get("build_cmd", ""))
             self.server_start_var.set(st.get("server_start", ""))
@@ -352,6 +363,7 @@ class AutoBuildGUI(tk.Tk):
                         "halt_on_fail": self.halt_on_fail_var.get(),
                         "auto_repair": self.auto_repair_var.get(),
                         "auto_restart": self.auto_restart_var.get(),
+                        "autonomous": self.autonomous_var.get(),
                         "language": self.lang_var.get(),
                         "build_cmd": self.build_cmd_var.get().strip(),
                         "server_start": self.server_start_var.get().strip(),
@@ -527,6 +539,10 @@ class AutoBuildGUI(tk.Tk):
         """Immutable per-run config built from the widgets. NO module globals are touched."""
         self._save_ui_state()
         lang = self.lang_var.get().strip()
+        autonomous = bool(self.autonomous_var.get())
+        max_repairs = int(self.max_repairs_var.get())
+        if autonomous:
+            max_repairs = max(25, max_repairs)
         return ab.BuildConfig(
             output_dir=self._out_dir(),
             api_url=self.url_var.get().strip() or ab.API_URL,
@@ -534,11 +550,11 @@ class AutoBuildGUI(tk.Tk):
             reasoning_effort=self.effort_var.get() or "default",
             max_tasks=int(self.max_tasks_var.get()),
             max_tokens=int(self.max_tokens_var.get()),
-            max_repairs=int(self.max_repairs_var.get()),
+            max_repairs=max_repairs,
             language="" if lang in ("", "auto") else lang,
             build_cmd=self.build_cmd_var.get().strip(),
-            auto_repair=bool(self.auto_repair_var.get()),
-            halt_on_failure=bool(self.halt_on_fail_var.get()),
+            auto_repair=True if autonomous else bool(self.auto_repair_var.get()),
+            halt_on_failure=False if autonomous else bool(self.halt_on_fail_var.get()),
             auto_restart=bool(self.auto_restart_var.get()),
             server_start=self.server_start_var.get().strip(),
         )
@@ -554,6 +570,7 @@ class AutoBuildGUI(tk.Tk):
             tasks=lambda snap: ev.put(("plan_done", snap)),
             toolchain=lambda name, banner: ev.put(("toolchain", banner)),
             new_file=lambda label: ev.put(("new_file", label)),
+            phase=lambda p: ev.put(("phase", p)),
         )
         return ab.RunContext(cfg, abort=self.abort_ctrl, cb=cb)
 
@@ -571,6 +588,33 @@ class AutoBuildGUI(tk.Tk):
         for b in (self.contract_btn, self.plan_btn, self.run_btn, self.force_btn, self.repair_btn):
             b.configure(state=state)
         self.stop_btn.configure(state="normal" if busy else "disabled")
+        if busy:
+            now = time.time()
+            self._run_t0 = now
+            self._phase_t0 = now
+            self._phase = "starting"
+            self._last_chars = 0
+            self._last_stream_el = 0.0
+            self.after(250, self._heartbeat)
+        else:
+            self._phase = ""
+
+    def _heartbeat(self) -> None:
+        if not self.busy:
+            return
+        now = time.time()
+        run_el = now - self._run_t0
+        ph_el = now - self._phase_t0
+        mins, secs = divmod(int(run_el), 60)
+        run_str = f"{mins:02d}m{secs:02d}s" if mins else f"{secs:02d}s"
+        rate = f" ({self._last_chars / self._last_stream_el:.0f} ch/s)" if self._last_stream_el >= 0.5 and self._last_chars > 0 else ""
+        ph_label = self._phase or "working"
+        self.telemetry_badge.configure(
+            text=f"{ph_label} | {self._last_chars:,} chars | {ph_el:.1f}s{rate} | tok: {self._last_tok} | run {run_str}"
+        )
+        if self._base_status and ph_label:
+            self.status_var.set(f"{self._base_status} — {ph_label} ({ph_el:.0f}s)")
+        self.after(250, self._heartbeat)
 
     def _abort_now(self) -> None:
         if not self.busy:
@@ -750,10 +794,22 @@ class AutoBuildGUI(tk.Tk):
                 self._clear_thoughts()
             elif kind == "thought":
                 self._append_thought(payload)
+            elif kind == "phase":
+                self._phase = payload
+                self._phase_t0 = time.time()
+                if payload == "prefill":
+                    self._last_chars = 0
+                    self._last_stream_el = 0.0
             elif kind == "telemetry":
                 chars, elapsed, tok = payload
-                self.telemetry_badge.configure(text=f"{chars:,} chars | {elapsed:.1f}s | tok: {tok}")
+                self._last_chars = chars
+                self._last_stream_el = elapsed
+                self._last_tok = tok
+                rate = f" ({chars / elapsed:.0f} ch/s)" if elapsed >= 0.5 and chars > 0 else ""
+                ph_label = self._phase or "streaming"
+                self.telemetry_badge.configure(text=f"{ph_label} | {chars:,} chars | {elapsed:.1f}s{rate} | tok: {tok}")
             elif kind == "status":
+                self._base_status = payload
                 self.status_var.set(payload)
             elif kind == "error":
                 self._append_log(payload)

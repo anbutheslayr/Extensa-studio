@@ -48,7 +48,7 @@ API_URL = "http://127.0.0.1:8087/v1/chat/completions"
 MODEL = "qwen4-35b-a3b"
 DEFAULT_OUTPUT_DIR = "."
 
-MAX_REPAIR_PASSES = 3
+MAX_REPAIR_PASSES = 10
 MAX_REPAIR_ERROR_CHARS = 3500
 MAX_REPAIR_FILES_PER_PASS = 5
 
@@ -63,7 +63,7 @@ MAX_CONTEXT_CHARS_PER_FILE = 4000
 MIN_OUTPUT_CHARS = 8
 PLAN_MAX_TOKENS = 2560
 LENGTH_RETRY_STEP = 1536
-LENGTH_RETRY_ATTEMPTS = 3
+LENGTH_RETRY_ATTEMPTS = 4
 MAX_TOKEN_CEILING = 32768
 OOM_TOKEN_FLOOR = 1024
 OOM_TOKEN_SHRINK = 0.75
@@ -127,6 +127,7 @@ class Callbacks:
     tasks: Callable[[list[dict]], None] | None = None               # deep-copied snapshot
     toolchain: Callable[[str, str], None] | None = None             # name, banner
     new_file: Callable[[str], None] | None = None                   # called when a new file starts generating
+    phase: Callable[[str], None] | None = None                      # prefill | thinking | coding | compiling
 
 
 class RunContext:
@@ -167,6 +168,10 @@ class RunContext:
     def status(self, msg: str) -> None:
         if self.cb.status:
             self.cb.status(msg)
+
+    def phase(self, msg: str) -> None:
+        if self.cb.phase:
+            self.cb.phase(msg)
 
     def tasks_changed(self, tasks: list[dict]) -> None:
         if self.cb.tasks:
@@ -449,6 +454,8 @@ def consume_stream(
     """Returns (content, finish_reason). finish_reason == 'interrupted' if the stream ended without a terminator."""
     chunks: list[str] = []
     total_chars = 0
+    thought_chars = 0
+    cur_phase = ""
     finish_reason = ""
     saw_done = False
     in_think, think_buf = False, ""
@@ -485,17 +492,23 @@ def consume_stream(
             reasoning = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thought") or ""
             if isinstance(reasoning, (dict, list)):
                 reasoning = json.dumps(reasoning)
-            if reasoning and on_thought:
-                on_thought(reasoning)
+            if reasoning:
+                thought_chars += len(reasoning)
+                if cur_phase != "thinking":
+                    cur_phase = "thinking"
+                    ctx.phase("thinking")
+                if on_thought:
+                    on_thought(reasoning)
+                elapsed = time.time() - t0
+                if on_chunk:
+                    on_chunk(thought_chars + total_chars, elapsed)
+                elif print_progress:
+                    print(f"\r    thinking {thought_chars} chars ({elapsed:.1f}s)", end="", flush=True)
             piece = delta.get("content") or ""
             if piece:
                 chunks.append(piece)
                 total_chars += len(piece)
                 elapsed = time.time() - t0
-                if on_chunk:
-                    on_chunk(total_chars, elapsed)
-                elif print_progress:
-                    print(f"\r    streaming {total_chars} chars ({elapsed:.1f}s)", end="", flush=True)
                 if on_thought:
                     think_buf += piece
                     while True:
@@ -514,6 +527,14 @@ def consume_stream(
                                 break
                             on_thought(think_buf[:end_idx])
                             think_buf, in_think = think_buf[end_idx + 8:], False
+                next_phase = "thinking" if (in_think or "<think>" in piece) else "coding"
+                if cur_phase != next_phase:
+                    cur_phase = next_phase
+                    ctx.phase(next_phase)
+                if on_chunk:
+                    on_chunk(thought_chars + total_chars, elapsed)
+                elif print_progress:
+                    print(f"\r    streaming {thought_chars + total_chars} chars ({elapsed:.1f}s)", end="", flush=True)
     finally:
         stream.close()  # reader thread is the only closer
 
@@ -553,6 +574,7 @@ def chat_complete(
         ctx.abort.raise_if_aborted()
         payload = build_payload(cfg, messages, temperature, tokens)
         try:
+            ctx.phase("prefill")
             stream = open_chat(ctx, payload)
             raw, finish = consume_stream(ctx, stream, on_chunk=on_chunk, on_thought=on_thought, print_progress=print_progress)
         except ServerOOMError as e:
@@ -944,7 +966,8 @@ def generate_file_with_length_escalation(
         code, closed = extract_code(raw)
         if finish == "length":
             if attempt < LENGTH_RETRY_ATTEMPTS:
-                nxt = min(MAX_TOKEN_CEILING, used + LENGTH_RETRY_STEP)
+                step = max(LENGTH_RETRY_STEP, used // 2)
+                nxt = min(MAX_TOKEN_CEILING, used + step)
                 ctx.log(f"  [length-retry {attempt + 1}/{LENGTH_RETRY_ATTEMPTS}] finish=length; max_tokens {used} -> {nxt}")
                 if ctx.cb.retry:
                     ctx.cb.retry(attempt + 1, LENGTH_RETRY_ATTEMPTS, used, nxt)
@@ -1021,16 +1044,22 @@ def repair_file(ctx: RunContext, goal: str, rel_path: str, err_lines: list[str],
            "sizes/signatures declared in the related interface files below.\n" if previous_failed else "")
         + f"{ctx_blob}\n--- Current {rel_path} ---\n{current[:9000]}\n"
     )
-    fixed, used = generate_file_with_length_escalation(ctx, _repair_system_prompt(tc_name, rel_path, is_manifest), user_prompt)
+    est_tokens = max(ctx.cfg.max_tokens, min(MAX_TOKEN_CEILING, int(len(current) / 2.2) + 3072))
+    ctx.log(f"[auto-repair] Sending {rel_path} ({len(current):,}B, max_tokens={est_tokens}) to model...")
+    t0 = time.time()
+    fixed, used = generate_file_with_length_escalation(
+        ctx, _repair_system_prompt(tc_name, rel_path, is_manifest), user_prompt, base_max_tokens=est_tokens
+    )
+    elapsed = time.time() - t0
     if fixed.strip() == current.strip():
-        ctx.log(f"[auto-repair] Model returned {rel_path} unchanged.")
+        ctx.log(f"[auto-repair] Model returned {rel_path} unchanged ({elapsed:.1f}s).")
         return False
     if len(current) > 600 and len(fixed) < 0.4 * len(current):
         ctx.log(f"[auto-repair] Rejected fix for {rel_path}: output shrank {len(current)}B -> {len(fixed)}B (likely truncation).")
         return False
     write_text(full_path, fixed)
     update_symbols_manifest(root, rel_path)
-    ctx.log(f"[auto-repair] Patched {rel_path} ({len(fixed)}B, tokens={used})")
+    ctx.log(f"[auto-repair] Patched {rel_path} ({len(fixed)}B, tokens={used}, {elapsed:.1f}s)")
     return True
 
 
@@ -1045,11 +1074,13 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
     ctx.log(f"[auto-repair] toolchain: {tcs.toolchain_banner(root, tc_name, cfg.build_cmd)}")
 
     prev_sig, stuck = "", 0
-    for pass_num in range(1, max(1, cfg.max_repairs) + 1):
+    total_passes = max(1, cfg.max_repairs)
+    for pass_num in range(1, total_passes + 1):
         if ctx.abort.is_aborted:
             ctx.log("Auto-repair aborted by user.")
             return False
-        ctx.status(f"Build check (pass {pass_num}/{cfg.max_repairs})...")
+        ctx.phase("compiling")
+        ctx.status(f"Build check (pass {pass_num}/{total_passes})...")
         res = tcs.run_build(root, tc_name, cfg.build_cmd)
         if res.ok:
             note = f" (unverified: {res.skipped_reason})" if res.skipped_reason else ""
@@ -1062,7 +1093,7 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
         if cfg.max_repairs <= 0:
             return False
 
-        ctx.log(f"[auto-repair pass {pass_num}/{cfg.max_repairs}] Build failed; diagnosing...")
+        ctx.log(f"[auto-repair pass {pass_num}/{total_passes}] Build failed; diagnosing...")
         fixed_det = tcs.deterministic_autofix(root, tc_name, res.output)
         if fixed_det:
             ctx.log(f"[auto-repair] Deterministic fix applied (no LLM) to: {', '.join(fixed_det)}")
@@ -1081,8 +1112,8 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
         sig = _error_signature(diags, res.output)
         stuck = stuck + 1 if sig == prev_sig else 0
         prev_sig = sig
-        if stuck >= 2:
-            ctx.log("[auto-repair] Same errors after two consecutive fixes; stopping to avoid a loop.\n" + res.output[-1200:])
+        if stuck >= 3:
+            ctx.log("[auto-repair] Same errors after three consecutive passes; stopping to avoid a loop.\n" + res.output[-1200:])
             return False
 
         # rank: most errors first; when stuck also try the interface files the failing files depend on
@@ -1103,7 +1134,9 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
         for rel in targets:
             if ctx.abort.is_aborted:
                 return False
-            ctx.status(f"Repair pass {pass_num}/{cfg.max_repairs}: {rel}")
+            if ctx.cb.new_file:
+                ctx.cb.new_file(f"[Repair {pass_num}/{total_passes}] {rel}")
+            ctx.status(f"Repair pass {pass_num}/{total_passes}: {rel}")
             try:
                 if repair_file(ctx, goal, rel, grouped[rel], contract_text, tc_name, previous_failed=stuck >= 1):
                     repaired_any = True
@@ -1122,6 +1155,10 @@ def repair_failed_builds(ctx: RunContext, goal: str, tasks: list[dict] | None = 
             except Exception as e:
                 ctx.log(f"[auto-repair] Failed to patch {rel}: {e}")
         if not repaired_any:
+            if stuck == 0 and pass_num < total_passes:
+                stuck = 1
+                ctx.log("[auto-repair] No files were patched; retrying next pass with dependency context.")
+                continue
             ctx.log("[auto-repair] No files were patched; stopping repair loop.")
             return False
 
@@ -1274,6 +1311,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--build-cmd", default="", help="Override build/verify command (shell string), e.g. \"npm run build && npm test\"")
     p.add_argument("--continue-on-error", action="store_true")
     p.add_argument("--no-auto-repair", action="store_true")
+    p.add_argument("--autonomous", "--until-built", action="store_true",
+                   help="Hands-off mode: continue on file errors and auto-repair up to 25 passes until build succeeds.")
     p.add_argument("--max-repairs", type=int, default=MAX_REPAIR_PASSES)
     p.add_argument("--max-tasks", type=int, default=12)
     p.add_argument("--max-tokens", type=int, default=4096)
@@ -1290,10 +1329,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def config_from_args(a: argparse.Namespace) -> BuildConfig:
+    autonomous = bool(getattr(a, "autonomous", False))
+    max_repairs = max(a.max_repairs, 25) if autonomous else a.max_repairs
     return BuildConfig(
         output_dir=a.output_dir, api_url=a.api_url, model=a.model, reasoning_effort=a.reasoning_effort,
-        max_tokens=a.max_tokens, max_tasks=a.max_tasks, max_repairs=a.max_repairs, language=a.language,
-        build_cmd=a.build_cmd, auto_repair=not a.no_auto_repair, halt_on_failure=not a.continue_on_error,
+        max_tokens=a.max_tokens, max_tasks=a.max_tasks, max_repairs=max_repairs, language=a.language,
+        build_cmd=a.build_cmd, auto_repair=True if autonomous else (not a.no_auto_repair),
+        halt_on_failure=False if autonomous else (not a.continue_on_error),
         auto_restart=not a.no_auto_restart, server_start=a.server_start, server_kill_image=a.server_kill_image,
         server_dry_run=a.server_dry_run, max_server_restarts=a.max_restarts, oom_max_retries=a.oom_max_retries,
     )
